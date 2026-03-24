@@ -1,38 +1,34 @@
 package com.example.vayuai
 
-import android.content.Context
+import android.app.Notification
+import android.content.Intent
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
-import android.speech.tts.TextToSpeech
-import java.util.*
 
-class VayuNotificationReader : NotificationListenerService(), TextToSpeech.OnInitListener {
-    private lateinit var tts: TextToSpeech
-
-    override fun onCreate() {
-        super.onCreate()
-        tts = TextToSpeech(this, this)
-    }
+class VayuNotificationReader : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        val prefs = getSharedPreferences("VayuPrefs", Context.MODE_PRIVATE)
-        if (!prefs.getBoolean("read_messages", false)) return
+        // Sirf WhatsApp ke messages check karega
+        if (sbn?.packageName == "com.whatsapp") {
+            val extras = sbn.notification.extras
+            val sender = extras.getString(Notification.EXTRA_TITLE) ?: return
+            val message = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: return
 
-        val packageName = sbn?.packageName
-        val sender = sbn?.notification?.extras?.getString("android.title")
+            // "WhatsApp" ya "2 new messages" aisi faltu cheezein ignore karega
+            if (sender == "WhatsApp" || message.contains("new messages")) return
 
-        if (sender != null && sender != "WhatsApp" && sender != "Instagram") {
-            if (packageName == "com.whatsapp") speak("Sir, WhatsApp par $sender ka message aaya hai.")
-            else if (packageName == "com.instagram.android") speak("Sir, Instagram par $sender ne message kiya hai.")
+            // Message aur bhejne wale ka naam chupke se save kar lega
+            val prefs = getSharedPreferences("VayuPrefs", MODE_PRIVATE)
+            prefs.edit().putString("last_msg_sender", sender).putString("last_msg_text", message).apply()
+
+            // VayuBackgroundService ko ishara bhejega bolne ke liye
+            val intent = Intent("VAYU_NEW_MESSAGE")
+            intent.putExtra("sender", sender)
+            sendBroadcast(intent)
         }
     }
 
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            tts.language = Locale("hi", "IN")
-            tts.setSpeechRate(0.85f)
-        }
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        // Jab notification hategi tab kuch nahi karna
     }
-    private fun speak(text: String) { tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, null) }
-    override fun onDestroy() { if (::tts.isInitialized) tts.shutdown(); super.onDestroy() }
 }

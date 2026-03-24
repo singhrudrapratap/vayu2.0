@@ -1,10 +1,12 @@
 package com.example.vayuai
 
+import com.example.vayuai.BuildConfig
 import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import android.widget.Button
 import android.widget.EditText
 import android.widget.Switch
@@ -61,5 +63,21 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
+
+        // (TESTING) API Key sahi se load hui ya nahi, yeh check karne ke liye:
+        val myApiKey = BuildConfig.NVIDIA_API_KEY
+        Log.d("VayuAI", "API Key mil gayi! Length: ${myApiKey.length}")
+    }
+
+    // YAHAN AAYEGA TERA NVIDIA KO CALL KARNE KA MAIN LOGIC
+    private fun callNvidiaAi(userInputText: String) {
+        // Apni API key ko variable mein le liya
+        val apiKey = BuildConfig.NVIDIA_API_KEY
+
+        Toast.makeText(this, "Vayu soch raha hai...", Toast.LENGTH_SHORT).show()
+        Log.d("VayuAI", "Sending data to NVIDIA...")
+
+        // TODO: Yahan par hum aage chal kar 'OkHttp' ya 'Retrofit' ka use karke
+        // NVIDIA ke server ko actual internet request bhejenge.
     }
 }
