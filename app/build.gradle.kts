@@ -1,6 +1,16 @@
+import java.util.Properties
+import java.io.FileInputStream
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.jetbrains.kotlin.android)
+}
+
+// 1. secrets.properties file ko read karne ka logic
+val secretsProperties = Properties()
+val secretsFile = rootProject.file("secrets.properties")
+if (secretsFile.exists()) {
+    secretsProperties.load(FileInputStream(secretsFile))
 }
 
 android {
@@ -15,6 +25,15 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // 2. Yahan hum API key ko BuildConfig mein set kar rahe hain
+        val apiKey = secretsProperties.getProperty("NVIDIA_API_KEY") ?: ""
+        buildConfigField("String", "NVIDIA_API_KEY", "\"$apiKey\"")
+    }
+
+    // 3. BuildConfig generate karne ke liye isko enable karna zaroori hai
+    buildFeatures {
+        buildConfig = true
     }
 
     buildTypes {
@@ -31,7 +50,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
-    
+
     kotlinOptions {
         jvmTarget = "11"
     }

@@ -9,6 +9,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -17,11 +20,23 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.ContactsContract
+import android.provider.MediaStore
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 
 class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
@@ -35,6 +50,12 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
     private var isWaitingForCommand = false
     private var allInstalledApps = mutableMapOf<String, String>()
 
+    // --- Overlay UI Variables ---
+    private var windowManager: WindowManager? = null
+    private var overlayView: View? = null
+    private var overlayTextView: TextView? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+
     override fun onCreate() {
         super.onCreate()
         tts = TextToSpeech(this, this)
@@ -42,10 +63,81 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
         createNotificationChannel()
         startForeground(1, getNotification("Vayu is silently waiting..."))
 
+        setupOverlayUI()
         loadAllApps()
         initializeSpeechRecognizer()
         startListeningSilent()
     }
+
+    // --- OVERLAY UI SETUP ---
+    private fun setupOverlayUI() {
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        layoutParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        )
+        layoutParams?.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        layoutParams?.y = 100
+
+        val layout = LinearLayout(this)
+        layout.orientation = LinearLayout.VERTICAL
+        layout.gravity = Gravity.CENTER
+
+        val containerParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        containerParams.setMargins(50, 0, 50, 50)
+        layout.layoutParams = containerParams
+        layout.setPadding(40, 40, 40, 40)
+
+        val shape = GradientDrawable()
+        shape.shape = GradientDrawable.RECTANGLE
+        shape.cornerRadius = 60f
+        shape.setColor(Color.parseColor("#1C1C1E"))
+        shape.setStroke(6, Color.parseColor("#4285F4"))
+        layout.background = shape
+
+        overlayTextView = TextView(this)
+        overlayTextView?.setTextColor(Color.WHITE)
+        overlayTextView?.textSize = 16f
+        overlayTextView?.gravity = Gravity.CENTER
+        overlayTextView?.text = "Vayu Sun Raha Hai..."
+
+        layout.addView(overlayTextView)
+        overlayView = layout
+    }
+
+    private fun showOverlay(text: String) {
+        Handler(Looper.getMainLooper()).post {
+            if (Settings.canDrawOverlays(this)) {
+                overlayTextView?.text = text
+                if (overlayView?.parent == null) {
+                    windowManager?.addView(overlayView, layoutParams)
+                }
+            } else {
+                Toast.makeText(this, "Vayu UI ke liye 'Display over other apps' permission do", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun updateOverlayText(text: String) {
+        Handler(Looper.getMainLooper()).post {
+            overlayTextView?.text = text
+        }
+    }
+
+    private fun hideOverlay() {
+        Handler(Looper.getMainLooper()).post {
+            if (overlayView?.parent != null) {
+                windowManager?.removeView(overlayView)
+            }
+        }
+    }
+    // -------------------------
 
     private fun initializeSpeechRecognizer() {
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
@@ -66,9 +158,6 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 if (!matches.isNullOrEmpty()) {
                     val spokenText = matches[0].lowercase(Locale.ENGLISH)
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(applicationContext, "Heard: $spokenText", Toast.LENGTH_SHORT).show()
-                    }
                     handleSpeech(spokenText)
                 }
                 Handler(Looper.getMainLooper()).postDelayed({ startListeningSilent() }, 1000)
@@ -78,7 +167,6 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
         })
     }
 
-    // ULTRA MUTE SYSTEM FOR BEEP (Google Mic Hack)
     private fun startListeningSilent() {
         if (!isListening) {
             audioManager.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
@@ -104,63 +192,264 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
 
         if (isWakeWordSaid || isWaitingForCommand) {
 
+            if (isWakeWordSaid && text.length < 15) {
+                speak("Ji sir")
+                isWaitingForCommand = true
+                showOverlay("Vayu sun raha hai...")
+                return
+            }
+
+            // --- NAYA FEATURE: FILE SEARCH, OPEN AUR SHARE ---
+            if (text.contains("file") || text.contains("document") || text.contains("pdf") || text.contains("photo")) {
+
+                // Vayu samjhega ki open karna hai ya send karna hai
+                val isOpening = text.contains("open") || text.contains("khol") || text.contains("dikha")
+                val isSending = text.contains("send") || text.contains("bhej") || text.contains("share")
+
+                // Faltu words hata kar sirf main keyword nikalna
+                var keyword = text.replace("vayu", "").replace("bhaiyu", "")
+                    .replace("naam", "").replace("ka", "").replace("ki", "").replace("hai", "")
+                    .replace("download", "").replace("mein", "").replace("folder", "")
+                    .replace("usko", "").replace("isko", "").replace("karo", "").replace("kar", "")
+                    .replace("file", "").replace("document", "").replace("photo", "").replace("pdf", "")
+                    .replace("dhoondh", "").replace("search", "")
+                    .replace("open", "").replace("khol", "").replace("dikha", "")
+                    .replace("send", "").replace("bhej", "").replace("share", "")
+                    .trim()
+
+                if (keyword.isNotEmpty()) {
+                    val action = if (isOpening) "open" else "share"
+                    showOverlay("File '$keyword' dhoondh raha hu...")
+                    isWaitingForCommand = false
+                    searchFileAndAction(keyword, action)
+                    Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 4000)
+                    return
+                }
+            }
+
             if (text.contains("youtube") && (text.contains("laga") || text.contains("play") || text.contains("gaana") || text.contains("song"))) {
                 val query = text.replace("youtube", "").replace("par", "").replace("jakar", "").replace("laga", "").replace("play", "").replace("karo", "").replace("vayu", "").trim()
+                showOverlay("YouTube par '$query' chala raha hu...")
                 speak("Ji sir, YouTube par $query chala raha hu.")
                 isWaitingForCommand = false
                 playOnYouTube(query)
+                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
                 return
             }
 
             if (text.contains("spotify") && (text.contains("laga") || text.contains("play") || text.contains("gaana") || text.contains("song"))) {
                 val query = text.replace("spotify", "").replace("par", "").replace("jakar", "").replace("laga", "").replace("play", "").replace("karo", "").replace("vayu", "").trim()
+                showOverlay("Spotify par '$query' play kar raha hu...")
                 speak("Ji sir, Spotify par $query play kar raha hu.")
                 isWaitingForCommand = false
                 playOnSpotify(query)
+                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
                 return
             }
 
             if (text.contains("call") && text.contains("whatsapp")) {
                 val name = text.replace("whatsapp", "").replace("par", "").replace("ko", "").replace("call", "").replace("laga", "").replace("karo", "").replace("vayu", "").trim()
+                showOverlay("WhatsApp call laga raha hu...")
                 isWaitingForCommand = false
                 makeWhatsAppCall(name)
+                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
                 return
             }
 
             if (text.contains("call") || text.contains("phone")) {
                 val name = text.replace("ko", "").replace("call", "").replace("laga", "").replace("karo", "").replace("vayu", "").replace("phone", "").trim()
+                showOverlay("Call laga raha hu...")
                 isWaitingForCommand = false
                 makeNormalCall(name)
+                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
                 return
             }
 
             if (text.contains("open") || text.contains("kholo")) {
                 isWaitingForCommand = false
-                if (text.contains("whatsapp")) { openApp("com.whatsapp", "WhatsApp"); return }
-                if (text.contains("youtube")) { openApp("com.google.android.youtube", "YouTube"); return }
-                if (text.contains("instagram")) { openApp("com.instagram.android", "Instagram"); return }
+                if (text.contains("whatsapp")) { showOverlay("WhatsApp open kar raha hu..."); openApp("com.whatsapp", "WhatsApp"); Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000); return }
+                if (text.contains("youtube")) { showOverlay("YouTube open kar raha hu..."); openApp("com.google.android.youtube", "YouTube"); Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000); return }
+                if (text.contains("instagram")) { showOverlay("Instagram open kar raha hu..."); openApp("com.instagram.android", "Instagram"); Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000); return }
 
                 for ((appName, packageName) in allInstalledApps) {
                     if (text.contains(appName)) {
+                        showOverlay("$appName open kar raha hu...")
                         openApp(packageName, appName)
+                        Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000)
                         return
                     }
                 }
+                showOverlay("App nahi mili!")
                 speak("Sir, ye app nahi mili.")
+                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000)
                 return
             }
 
             if (text.contains("message") || text.contains("whatsapp")) {
                 isWaitingForCommand = false
+                showOverlay("Message bhej raha hu...")
                 searchContactAndSend(text)
+                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
                 return
             }
 
-            if (isWakeWordSaid && text.length < 15) {
-                speak("Ji sir")
-                isWaitingForCommand = true
+            if (isWakeWordSaid && text.length >= 15 && !text.contains("message") && !text.contains("call") && !text.contains("file") && !text.contains("document") && !text.contains("pdf")) {
+                val query = text.replace("vayu", "").replace("bhaiyu", "").trim()
+                if (query.isNotEmpty()) {
+                    isWaitingForCommand = false
+                    showOverlay("Sawal: $query\nVayu soch raha hai...")
+                    speak("Ek second sir...")
+                    callNvidiaAi(query)
+                    return
+                }
             }
         }
+    }
+
+    // --- NAYA LOGIC: FILE DHOONDHNA, OPEN YA SHARE KARNA ---
+    @SuppressLint("Range")
+    private fun searchFileAndAction(keyword: String, action: String) {
+        Thread {
+            var fileUri: Uri? = null
+            var exactFileName = ""
+            var mimeType = "*/*"
+
+            // Naye Android (10+) mein Downloads folder properly access karne ke liye
+            val urisToSearch = listOf(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.Downloads.EXTERNAL_CONTENT_URI else null,
+                MediaStore.Files.getContentUri("external")
+            ).filterNotNull()
+
+            for (searchUri in urisToSearch) {
+                if (fileUri != null) break
+
+                val projection = arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.DISPLAY_NAME, MediaStore.Files.FileColumns.MIME_TYPE)
+                val selection = "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?"
+                // Keyword match karega, chahe aage peeche kuch bhi ho (%RRB%)
+                val selectionArgs = arrayOf("%$keyword%")
+
+                try {
+                    val cursor = contentResolver.query(searchUri, projection, selection, selectionArgs, null)
+                    cursor?.use {
+                        if (it.moveToFirst()) {
+                            val id = it.getLong(it.getColumnIndex(MediaStore.Files.FileColumns._ID))
+                            exactFileName = it.getString(it.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME))
+                            mimeType = it.getString(it.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)) ?: "*/*"
+                            fileUri = Uri.withAppendedPath(searchUri, id.toString())
+                        }
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+
+            Handler(Looper.getMainLooper()).post {
+                if (fileUri != null) {
+                    if (action == "open") {
+                        speak("Ji sir, $exactFileName open kar raha hu.")
+                        updateOverlayText("Open kar raha hu: $exactFileName")
+
+                        val openIntent = Intent(Intent.ACTION_VIEW)
+                        openIntent.setDataAndType(fileUri, mimeType)
+                        openIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+
+                        try {
+                            startActivity(openIntent)
+                        } catch (e: Exception) {
+                            speak("Sir, is file ko open karne wali koi app nahi mili.")
+                        }
+                    } else { // Share karna
+                        speak("Ji sir, $exactFileName mil gayi. Share kar raha hu.")
+                        updateOverlayText("Share kar raha hu: $exactFileName")
+
+                        val shareIntent = Intent(Intent.ACTION_SEND)
+                        shareIntent.type = mimeType
+                        shareIntent.putExtra(Intent.EXTRA_STREAM, fileUri)
+                        shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+                        val chooser = Intent.createChooser(shareIntent, "File share karein").apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        try {
+                            startActivity(chooser)
+                        } catch (e: Exception) {
+                            speak("Sir, share karne mein problem aayi.")
+                        }
+                    }
+                } else {
+                    speak("Sir, mujhe '$keyword' naam ki koi file nahi mili.")
+                    updateOverlayText("File nahi mili: $keyword")
+                }
+            }
+        }.start()
+    }
+
+    private fun callNvidiaAi(query: String) {
+        Thread {
+            try {
+                val apiKey = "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"
+                val url = URL("https://integrate.api.nvidia.com/v1/chat/completions")
+                val connection = url.openConnection() as HttpURLConnection
+                connection.requestMethod = "POST"
+                connection.setRequestProperty("Authorization", "Bearer $apiKey")
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.doOutput = true
+
+                val jsonBody = JSONObject()
+                jsonBody.put("model", "meta/llama-3.1-8b-instruct")
+
+                val messageArray = JSONArray()
+                val messageObj = JSONObject()
+                messageObj.put("role", "user")
+
+                val prompt = "Tumhara naam Vayu hai. Tum ek smart AI assistant ho. Sirf Hindi ya Hinglish mein 2-3 line mein point to point jawab do. Sawal: $query"
+                messageObj.put("content", prompt)
+
+                messageArray.put(messageObj)
+                jsonBody.put("messages", messageArray)
+                jsonBody.put("max_tokens", 150)
+
+                val outputStreamWriter = OutputStreamWriter(connection.outputStream)
+                outputStreamWriter.write(jsonBody.toString())
+                outputStreamWriter.flush()
+                outputStreamWriter.close()
+
+                val responseCode = connection.responseCode
+                if (responseCode == HttpURLConnection.HTTP_OK) {
+                    val inputStream = connection.inputStream
+                    val responseString = inputStream.bufferedReader().use { it.readText() }
+                    inputStream.close()
+
+                    val jsonResponse = JSONObject(responseString)
+                    val choices = jsonResponse.getJSONArray("choices")
+                    if (choices.length() > 0) {
+                        val message = choices.getJSONObject(0).getJSONObject("message")
+                        var replyText = message.getString("content")
+                        replyText = replyText.replace("*", "").replace("#", "")
+
+                        updateOverlayText("Jawab: $replyText")
+                        Handler(Looper.getMainLooper()).post { speak(replyText) }
+                        Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 6000)
+
+                    } else {
+                        updateOverlayText("Jawab nahi mila.")
+                        Handler(Looper.getMainLooper()).post { speak("Sir, mujhe iska jawab nahi mil paya.") }
+                        Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
+                    }
+                } else {
+                    updateOverlayText("Server error.")
+                    Handler(Looper.getMainLooper()).post { speak("Sir, server mein thodi problem aa rahi hai.") }
+                    Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
+                }
+                connection.disconnect()
+
+            } catch (e: Exception) {
+                e.printStackTrace()
+                updateOverlayText("Internet connection error.")
+                Handler(Looper.getMainLooper()).post { speak("Sir, internet se connect nahi ho pa raha.") }
+                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
+            }
+        }.start()
     }
 
     private fun playOnYouTube(query: String) {
@@ -360,7 +649,6 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
                 "Vayu Service",
                 NotificationManager.IMPORTANCE_DEFAULT
             )
-            // Yahan se "Context." hata diya aur null safety ke liye "?" laga diya
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
     }
@@ -374,10 +662,12 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
     override fun onBind(intent: Intent?): IBinder? = null
+
     override fun onDestroy() {
         isListening = false
         speechRecognizer.destroy()
         if (::tts.isInitialized) tts.shutdown()
+        hideOverlay()
         super.onDestroy()
     }
 }
