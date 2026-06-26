@@ -4,6 +4,7 @@ import java.io.FileInputStream
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.jetbrains.kotlin.android)
+    alias(libs.plugins.kapt)
 }
 
 // 1. secrets.properties file ko read karne ka logic
@@ -17,10 +18,9 @@ android {
     namespace = "com.example.vayuai"
     compileSdk = 35
 
-    // --- YAHAN ADD KIYA HAI NOCOMPRESS LOGIC ---
-    // Ye Vosk model ki files ko dabne (compress hone) se rokega
+    // 🔥 NAYA UPDATE: "gguf" ko add kiya taaki 400MB ka dimaag corrupt na ho
     androidResources {
-        noCompress.addAll(listOf("mdl", "fst", "int", "dict", "ivector", "conf", "mat", "stats", "dubm", "ie"))
+        noCompress.addAll(listOf("mdl", "fst", "int", "dict", "ivector", "conf", "mat", "stats", "dubm", "ie", "gguf"))
     }
     // -------------------------------------------
 
@@ -33,12 +33,22 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // 2. Yahan hum API key ko BuildConfig mein set kar rahe hain
-        val apiKey = secretsProperties.getProperty("NVIDIA_API_KEY") ?: ""
-        buildConfigField("String", "NVIDIA_API_KEY", "\"$apiKey\"")
+        // 🔥 64-BIT ASLI PHONE RULE (Emulator aur 32-bit block kar diya)
+        ndk {
+            abiFilters.add("arm64-v8a")
+        }
+
+        // 2. API keys in BuildConfig
+        val nvidiaKey = secretsProperties.getProperty("NVIDIA_API_KEY") ?: ""
+        buildConfigField("String", "NVIDIA_API_KEY", "\"$nvidiaKey\"")
+
+        val newsKey = secretsProperties.getProperty("NEWS_API_KEY") ?: ""
+        buildConfigField("String", "NEWS_API_KEY", "\"$newsKey\"")
+
+        val groqKey = secretsProperties.getProperty("GROQ_API_KEY") ?: ""
+        buildConfigField("String", "GROQ_API_KEY", "\"$groqKey\"")
     }
 
-    // 3. BuildConfig generate karne ke liye isko enable karna zaroori hai
     buildFeatures {
         buildConfig = true
     }
@@ -70,11 +80,18 @@ dependencies {
     implementation(libs.androidx.constraintlayout)
 
     // --- VOSK OFFLINE WAKE WORD LIBRARIES ---
-    // 1. JNA ko wapas laaye hain taaki app crash na ho
     implementation("net.java.dev.jna:jna:5.13.0@aar")
-
-    // 2. Vosk wali line mein 'exclude' lagaya hai taaki Duplicate Error na aaye
     implementation("com.alphacephei:vosk-android:0.3.38") {
         exclude(group = "net.java.dev.jna", module = "jna")
     }
+
+    // --- OKHTTP & COROUTINES ---
+    implementation(libs.okhttp)
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+
+    // --- ROOM DATABASE ---
+    implementation(libs.androidx.room.runtime)
+    kapt(libs.androidx.room.compiler)
+    implementation(libs.androidx.room.ktx)
 }

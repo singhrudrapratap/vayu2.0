@@ -11,63 +11,84 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
+import android.media.AudioRecord
+import android.media.AudioFormat
+import android.media.MediaRecorder
 import android.media.AudioManager
 import android.media.Ringtone
-import android.media.RingtoneManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
-import android.os.Looper
 import android.os.IBinder
-import android.provider.AlarmClock
-import android.provider.ContactsContract
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowManager
-import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
-import androidx.core.graphics.toColorInt
-import androidx.core.net.toUri
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.Locale
-
-// --- HARDWARE IMPORTS ---
-import android.hardware.camera2.CameraManager
-import android.os.BatteryManager
-
-// --- VOSK IMPORTS ---
 import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.SpeechService
 import org.vosk.android.StorageService
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Calendar
+import java.util.Locale
+import android.hardware.camera2.CameraManager
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import com.example.vayuai.focus.FocusModeManager
+import com.example.vayuai.receiver.ModeChangeReceiver
+import kotlin.random.Random
+import com.example.vayuai.call.CallStateManager
+import com.example.vayuai.call.CallActionHandler
+import com.example.vayuai.call.CallCommandHandler
+import com.example.vayuai.call.ContactResolver
+import com.example.vayuai.file.PdfManager
+import com.example.vayuai.file.WhatsAppPdfSender
 
+@SuppressLint("MissingPermission", "Range")
 class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
+
+    // --- COROUTINE SCOPE FOR BACKGROUND TASKS ---
+    private val serviceJob = Job()
+    private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
 
     private lateinit var speechRecognizer: SpeechRecognizer
     private lateinit var tts: TextToSpeech
     private lateinit var audioManager: AudioManager
+    private lateinit var cameraManager: CameraManager
     private val channelId = "VayuServiceChannel"
 
     private var isListening = false
     private var allInstalledApps = mutableMapOf<String, String>()
     private var ringtone: Ringtone? = null
+
+    // Hardware State
+    private var isFlashlightOn = false
+
+    // 🔥 WAKELOCK VARIABLE
+    private var wakeLock: PowerManager.WakeLock? = null
 
     // --- Overlay UI Variables ---
     private var windowManager: WindowManager? = null
@@ -77,26 +98,182 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
 
     // --- VOSK VARIABLES ---
     private var voskModel: Model? = null
+
+    // 🔥 NAYA: Voice Lock ke variables (YAHAN PASTE KARNA HAI)
+    private var voskSpkModel: org.vosk.SpeakerModel? = null
+
+    var isEnrollmentMode = false // Jab button dabayega tab ye true hoga
+
     private var voskSpeechService: SpeechService? = null
+    private var voskJob: Job? = null
     private val tag = "VayuService"
 
-    // --- MESSAGE RECEIVER ---
+    // --- NEW ARCHITECTURE ---
+    private lateinit var taskExecutor: VayuTaskExecutor
+    private lateinit var overlayManager: VayuOverlayManager
+
+    // --- API MANAGER ---
+    private lateinit var apiManager: ApiManager
+
+    // --- FOCUS MODE MANAGERS ---
+    private lateinit var focusModeManager: FocusModeManager
+    private lateinit var modeChangeReceiver: ModeChangeReceiver
+
+    // --- CALL MANAGERS ---
+    private lateinit var callCommandHandler: CallCommandHandler
+    private lateinit var callStateManager: CallStateManager
+    private lateinit var callActionHandler: CallActionHandler
+
+    // --- FOLLOW UP ENGINE ---
+    private var isWaitingForConfirmation = false
+    private var aiResponseUtteranceId = ""
+
+    // --- PERSONALITY ENGINE ---
+    private var personalityMode = "normal"
+    private var userMood = "neutral"
+    private var conversationCount = 0
+    private var userName = "Lucky"
+    private val roasts = mutableListOf<String>()
+    private val compliments = mutableListOf<String>()
+    private val wittyComebacks = mutableListOf<String>()
+
+    // --- SELF-LEARNING ENGINE ---
+    private lateinit var learningEngine: SelfLearningEngine
+    private var lastCommand = ""
+    private var lastContext = ""
+    private var conversationHistory = mutableListOf<String>()
+    private var userPreferences = mutableMapOf<String, String>()
+
+    // 🔥🔥 SMART MEMORY ENGINE 🔥🔥
+    private lateinit var memoryManager: MemoryManager
+
+    // --- PROACTIVE ENGINE VARIABLES ---
+    private var morningGreetingDone = false
+    private var afternoonGreetingDone = false
+    private var eveningGreetingDone = false
+    private var nightGreetingDone = false
+    private var batteryWarning15Done = false
+    private var batteryWarning5Done = false
+    private var lastBatteryPct = 100
+    private var isScreenOn = true
+    private var screenOnTime = 0L
+    private var lastScreenStateChange = System.currentTimeMillis()
+
+    private val forceListenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == "VAYU_FORCE_LISTEN") {
+                startListeningForCommand()
+            }
+            // 🔥 NAYA: UI se button dabne par aawaz save karne ka trigger
+            if (intent?.action == "VAYU_ENROLL_VOICE") {
+                startVoiceEnrollment()
+            }
+        }
+    }
     private val notificationReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val sender = intent?.getStringExtra("sender")
+            val message = intent?.getStringExtra("message") ?: ""
             if (sender != null) {
-                speak("Sir, $sender ka message aaya hai.")
+                learningEngine.trackContactInteraction(sender, "message")
+                showOverlay("📩 $sender ka message!")
+                speakWithPersonality("Arre wah! $sender ka message aaya hai: $message", "excited")
+                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 5000)
+            }
+        }
+    }
+
+    // Ek variable bana le apni class ke upar
+    private var isLowPowerMode = false
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    Log.d("VayuBatterySaver", "Screen OFF! Vayu ab Low Power Mode mein gaya.")
+                    isLowPowerMode = true
+
+                    // 1. Heavy Wakelock chhod do, sirf Mic ON rakho
+                    wakeLock?.let { if (it.isHeld) it.release() }
+
+                    // 2. Sirf Partial Wakelock lagao taaki phone deep sleep mein na jaye aur mic sunta rahe
+                    val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VayuAI::MicListen")
+                    wakeLock?.acquire(10 * 60 * 1000L /*10 minutes max*/)
+
+                    // Note: Vosk abhi bhi sun raha hai, par hum baki sab features band kar denge.
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    Log.d("VayuBatterySaver", "Screen ON! Vayu Full Power Mode mein wapas aaya.")
+                    isLowPowerMode = false
+                }
+            }
+        }
+    }
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_BATTERY_CHANGED) {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                val batteryPct = (level * 100 / scale.toFloat()).toInt()
+                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                        status == BatteryManager.BATTERY_STATUS_FULL
+
+                handleProactiveBattery(batteryPct, isCharging)
+                lastBatteryPct = batteryPct
+            }
+        }
+    }
+
+    private val timeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_TIME_TICK) {
+                checkTimeBasedGreetings()
+                checkProactiveAlerts()
+            }
+        }
+    }
+
+    // 🔥 Naya Receiver jo Alarm bajne par awaz nikalega
+    private val reminderSpeechReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
+            val task = intent?.getStringExtra("TASK_TITLE") ?: "kaam"
+
+            // Vayu ki awaz:
+            speak("Sir, main yaad dila raha hoon, aapke '$task' ka time ho gaya hai.")
+            Log.d("VayuReminder", "Vayu bol raha hai: $task")
+        }
+    }
+
+    private val callReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                "VAYU_CALL_INCOMING" -> {
+                    val caller = intent.getStringExtra("caller_name") ?: "Unknown"
+                    callCommandHandler.startCallMode(caller)
+                }
+                "VAYU_CALL_STOPPED" -> {
+                    callCommandHandler.stopRinging()
+                }
             }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+
+        // 🔥 WAKELOCK CHALU KARNA (CPU KO SONE NAHI DEGA)
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VayuAI::BackgroundListening")
+        wakeLock?.acquire()
+
         tts = TextToSpeech(this, this)
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         createNotificationChannel()
 
-        // ANDROID 14 FIX
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startForeground(
                 1,
@@ -107,59 +284,73 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
             startForeground(1, getNotification("Vayu Wake Word ke liye sun raha hai..."))
         }
 
-        // RECEIVER KO CHALU KARNA
-        val filter = IntentFilter("VAYU_NEW_MESSAGE")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.registerReceiver(this, notificationReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-        } else {
-            ContextCompat.registerReceiver(this, notificationReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        val micFilter = IntentFilter()
+        micFilter.addAction("VAYU_FORCE_LISTEN")
+        micFilter.addAction("VAYU_ENROLL_VOICE") // 🔥 NAYA
+        ContextCompat.registerReceiver(this, forceListenReceiver, micFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        val msgFilter = IntentFilter("VAYU_NEW_MESSAGE")
+        ContextCompat.registerReceiver(this, notificationReceiver, msgFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        val screenFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
         }
+        ContextCompat.registerReceiver(this, screenReceiver, screenFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+// ❌ Purana Code (Hata de)
+// val batteryFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+
+// ✅ Naya Code (Battery friendly)
+        val batteryFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_BATTERY_LOW) // Sirf tab trigger hoga jab battery low hogi
+            addAction(Intent.ACTION_BATTERY_OKAY) // Jab charge ho jayegi tab trigger hoga
+        }
+        registerReceiver(batteryReceiver, batteryFilter)
+      //  val timeFilter = IntentFilter(Intent.ACTION_TIME_TICK)
+       // ContextCompat.registerReceiver(this, timeReceiver, timeFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        val callFilter = IntentFilter()
+        callFilter.addAction("VAYU_CALL_INCOMING")
+        callFilter.addAction("VAYU_CALL_STOPPED")
+        ContextCompat.registerReceiver(this, callReceiver, callFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        val reminderFilter = android.content.IntentFilter("VAYU_PLAY_REMINDER_VOICE")
+        androidx.core.content.ContextCompat.registerReceiver(this, reminderSpeechReceiver, reminderFilter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        focusModeManager = FocusModeManager(this)
+        modeChangeReceiver = ModeChangeReceiver(tts)
+
+        val modeFilter = IntentFilter(FocusModeManager.ACTION_MODE_CHANGED)
+        ContextCompat.registerReceiver(this, modeChangeReceiver, modeFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        callCommandHandler = CallCommandHandler(this, tts)
+        callStateManager = CallStateManager(this, focusModeManager, callCommandHandler)
+        callActionHandler = CallActionHandler(this)
+        callStateManager.startListening()
 
         setupOverlayUI()
         loadAllApps()
         initializeSpeechRecognizerForCommands()
         initVosk()
-    }
+        apiManager = ApiManager()
+        initPersonalityEngine()
 
-    // --- VOSK SETUP LOGIC ---
-    private fun initVosk() {
-        showOverlay("Vosk Model load ho raha hai...")
-        Log.i(tag, "Unpacking Vosk model from assets...")
+        learningEngine = SelfLearningEngine(this)
+        loadLearnedData()
 
-        StorageService.unpack(this, "model-hi", "model",
-            { model: Model ->
-                voskModel = model
-                Log.i(tag, "Vosk model load ho gaya!")
-                hideOverlay()
-                startVoskListening()
-            },
-            { exception: Exception ->
-                Log.e(tag, "Vosk model load karne mein error: ${exception.message}")
-                updateOverlayText("Vosk Model Error!")
-            }
+        // 🔥 MEMORY ENGINE INITIALIZE
+        memoryManager = MemoryManager(this)
+
+        // --- INITIALIZE NEW ARCHITECTURE ---
+        overlayManager = VayuOverlayManager(this)
+        taskExecutor = VayuTaskExecutor(
+            scope = serviceScope,
+            context = this
         )
-    }
 
-    private fun startVoskListening() {
-        if (voskModel == null) return
-        try {
-            if (voskSpeechService == null) {
-                val recognizer = Recognizer(voskModel, 16000.0f)
-                voskSpeechService = SpeechService(recognizer, 16000.0f)
-            }
-            voskSpeechService?.startListening(voskListener)
-            Log.i(tag, "Vosk started listening for Wake Word silently.")
-        } catch (e: Exception) {
-            Log.e(tag, "Vosk start error: ${e.message}")
-        }
-    }
+        val prefs = getSharedPreferences("VayuPrefs", Context.MODE_PRIVATE)
+        userName = prefs.getString("user_name", "Lucky") ?: "Lucky"
 
-    private val voskListener = object : org.vosk.android.RecognitionListener {
-        override fun onPartialResult(hypothesis: String?) { checkWakeWord(hypothesis) }
-        override fun onResult(hypothesis: String?) { checkWakeWord(hypothesis) }
-        override fun onFinalResult(hypothesis: String?) {}
-        override fun onError(exception: Exception?) { Log.e(tag, "Vosk Error: ${exception?.message}") }
-        override fun onTimeout() {}
+        startProactiveEngine()
     }
 
     private fun checkWakeWord(jsonStr: String?) {
@@ -168,852 +359,365 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
             val jsonObj = JSONObject(jsonStr)
             val text = jsonObj.optString("text", jsonObj.optString("partial", "")).lowercase()
 
-            if (text.isNotBlank()) {
-                Log.d(tag, "Vosk Kya Sun Raha Hai -> $text")
+            // Voice Print Check
+            var liveVector: FloatArray? = null
+            if (jsonObj.has("spk")) {
+                val spkArray = jsonObj.getJSONArray("spk")
+                liveVector = FloatArray(spkArray.length())
+                for (i in 0 until spkArray.length()) { liveVector[i] = spkArray.getDouble(i).toFloat() }
+            }
+
+            // 1. Enrollment Mode Logic
+            if (isEnrollmentMode) {
+                if (liveVector != null) {
+                    // 🔥 FIX 2: Guard lagao! Sirf tabhi save karo jab user actually "Hello Vayu" bole
+                    if (text.contains("hello vayu") || text.contains("हैलो वायु") || text.contains("हेलो वायु")) {
+                        saveVoicePrint(liveVector)
+                        isEnrollmentMode = false
+                        speak("Maine aapki aawaz save kar li hai. Ab main aapko sun sakta hoon.")
+                        Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000)
+                    } else {
+                        Log.d("VayuDebug", "Awaz aayi par Hello Vayu nahi bola. Ignore kar rahe hain.")
+                    }
+                }
+                return // Enrollment chal raha hai, toh code yahan se wapas bhej do
+            }
+
+            // 2. Security Check (Voice Match & Bypass Prevention)
+            val savedVector = getSavedVoicePrint()
+
+            if (savedVector != null) {
+                if (liveVector == null) return // Partial text bypass rokne ke liye
+
+                val matchScore = cosineSimilarity(savedVector, liveVector)
+                Log.d("VayuVoiceLock", "Aawaz Match Score: $matchScore")
+
+                // 🔥 YAHAN APNA NAYA PERFECT THRESHOLD DAAL DO
+                if (matchScore < 0.45f) {
+                    Log.d("VayuVoiceLock", "Dusre ki aawaz! Score tha: $matchScore")
+                    return
+                }
+
+                // 👇 YAHAN SE MAGIC CODE SHURU (Bracket ke ANDAR) 👇
+
+                // Jab aawaz match ho jaye (Score > 0.45)...
+                Log.d("VayuVoiceLock", "Wake Word Detect ho gaya!")
+
+                // 🔥 MAGIC CODE: Agar screen band hai, toh usko turant ON karo!
+                val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+                if (!powerManager.isInteractive) {
+                    Log.d("VayuDebug", "Screen OFF thi, Vayu ab screen ON kar raha hai!")
+
+                    @Suppress("DEPRECATION")
+                    val screenWakeLock = powerManager.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "VayuAI::WakeUpScreen"
+                    )
+                    screenWakeLock.acquire(3000) // 3 second ke liye screen jalegi
+                    screenWakeLock.release() // Screen jalne ke baad lock chhod do
+                }
+
+                // Iske baad Vayu ka dialogue aayega...
+                speak("Ji, main sun raha hoon")
+
+            } // 👈 DEKH, CLOSING BRACKET YAHAN SABSE NEECHE AAYEGA!
+// ... aur tera baaki ka Command processing shuru hoga
+
+// 🔥 YE LOGS ADD KAR (Verify karne ke liye)
+            if (savedVector == null) {
+                Log.e("VayuDebug", "🚨 SAVED VECTOR NULL HAI! Lock kaam nahi karega.")
+            } else {
+                Log.d("VayuDebug", "✅ SAVED VECTOR MIL GAYA! Size: ${savedVector.size}")
+            }
+
+            // 3. Command & Wake-Word Logic
+            if (CallCommandHandler.isCallActive) {
+                callCommandHandler.processText(text)
+                return
             }
 
             var isWakeWordDetected = false
-
             val isMediaPlaying = audioManager.isMusicActive
 
-            if (isMediaPlaying) {
-                if (text.contains("hey vayu") || text.contains("hello vayu") || text.contains("हैलो वायु") || text.contains("हेलो वायु")) {
-                    isWakeWordDetected = true
-                }
-            } else {
-                if (text.contains("vayu") || text.contains("hey vayu") || text.contains("वायु") || text.contains("हैलो वायु") || text.contains("हेलो वायु") || text.contains("भैयू") || text.contains("बायु") || text.contains("बाबू")) {
-                    isWakeWordDetected = true
-                }
+            // Yahan check kar rahe hain "Hello Vayu"
+            if (text.contains("hello vayu") || text.contains("हैलो वायु") || text.contains("हेलो वायु")) {
+                speak("Ji Lucky, main sun raha hoon.")
+                isWakeWordDetected = true
+            } else if (!isMediaPlaying && (text.contains("vayu") || text.contains("वायु"))) {
+                isWakeWordDetected = true
             }
 
             if (isWakeWordDetected) {
-                Log.i(tag, "Vosk: Wake word pakad liya! Text: $text")
-
-                voskSpeechService?.cancel()
-                voskSpeechService?.shutdown()
-                voskSpeechService = null
-
-                Handler(Looper.getMainLooper()).postDelayed({
-                    onWakeWordDetected()
-                }, 1000)
-            }
-        } catch (e: Exception) { }
-    }
-
-    private fun onWakeWordDetected() {
-        speak("Ji sir")
-        showOverlay("Vayu sun raha hai...")
-        startListeningForCommand()
-    }
-
-    // --- GOOGLE SPEECH RECOGNIZER ---
-    private fun initializeSpeechRecognizerForCommands() {
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
-        speechRecognizer.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-
-            override fun onError(error: Int) {
-                isListening = false
-                Log.e(tag, "SpeechRecognizer Error: $error")
-                hideOverlay()
-                restartVosk()
+                stopVosk()
+                Handler(Looper.getMainLooper()).postDelayed({ onWakeWordDetected() }, 1000)
             }
 
-            override fun onResults(results: Bundle?) {
-                isListening = false
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                if (!matches.isNullOrEmpty()) {
-                    val spokenText = matches[0].lowercase(Locale.ENGLISH)
-                    Log.i(tag, "Command Suni: $spokenText")
-                    handleSpeech(spokenText)
-                } else {
-                    hideOverlay()
-                }
-                restartVosk()
-            }
-            override fun onPartialResults(partialResults: Bundle?) {}
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
+        } catch (e: Exception) {
+            Log.e("VayuDebug", "Error: ${e.message}")
+        }
     }
 
-    private fun restartVosk() {
+    // ========================================================
+    // SELF LEARNING ENGINE
+    // ========================================================
+    inner class SelfLearningEngine(private val context: Context) {
+        private val prefs = context.getSharedPreferences("VayuLearning", Context.MODE_PRIVATE)
+        private val commandFrequency = mutableMapOf<String, Int>()
+        private val appUsageCount = mutableMapOf<String, Int>()
+        private val contactFrequency = mutableMapOf<String, Int>()
+        private val synonymMap = mutableMapOf<String, String>()
+        private val contextPatterns = mutableMapOf<String, MutableList<String>>()
+        private val commandSuccessRate = mutableMapOf<String, Pair<Int, Int>>()
+        private val timePatterns = mutableMapOf<Int, MutableList<String>>()
+        private var preferredCity = "Delhi"
+        private var preferredMusicApp = "spotify"
+        private var preferredContact = ""
+
+        init { loadAllData() }
+
+        fun learnCommand(command: String, success: Boolean, context: String = "") {
+            commandFrequency[command] = (commandFrequency[command] ?: 0) + 1
+            val current = commandSuccessRate[command] ?: Pair(0, 0)
+            commandSuccessRate[command] = Pair(if (success) current.first + 1 else current.first, current.second + 1)
+            if (lastCommand.isNotEmpty() && context.isNotEmpty()) {
+                val patterns = contextPatterns.getOrPut(lastCommand) { mutableListOf() }
+                patterns.add(command)
+                if (patterns.size > 10) patterns.removeAt(0)
+            }
+            val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            val timeCmds = timePatterns.getOrPut(hour) { mutableListOf() }
+            timeCmds.add(command)
+            if (timeCmds.size > 5) timeCmds.removeAt(0)
+            if (Random.nextInt(5) == 0) saveAllData()
+            lastCommand = command
+        }
+
+        fun learnAppUsage(appName: String) { appUsageCount[appName] = (appUsageCount[appName] ?: 0) + 1 }
+        fun trackContactInteraction(contactName: String, type: String) {
+            val key = "$contactName:$type"
+            contactFrequency[key] = (contactFrequency[key] ?: 0) + 1
+            val maxFreq = contactFrequency.maxByOrNull { it.value }?.key
+            if (maxFreq != null) { preferredContact = maxFreq.split(":")[0] }
+        }
+        fun learnSynonym(userWord: String, formalWord: String) {
+            synonymMap[userWord.lowercase()] = formalWord.lowercase()
+            saveAllData()
+        }
+        fun learnPreference(key: String, value: String) {
+            when (key) {
+                "city" -> preferredCity = value
+                "music_app" -> preferredMusicApp = value
+                else -> userPreferences[key] = value
+            }
+            saveAllData()
+        }
+
+        fun getSuggestedCommand(currentInput: String): String? {
+            synonymMap.forEach { (slang, formal) ->
+                if (currentInput.contains(slang)) return currentInput.replace(slang, formal)
+            }
+            return null
+        }
+
+        fun getSmartGreeting(): String {
+            val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            val topCommand = timePatterns[hour]?.groupingBy { it }?.eachCount()?.maxByOrNull { it.value }?.key
+            return when {
+                topCommand?.contains("weather") == true -> "Good morning $userName! Aaj mausam check karein kya?"
+                topCommand?.contains("spotify") == true -> "Good morning $userName! Gaane sunne hain?"
+                topCommand?.contains("youtube") == true -> "Good morning $userName! Kuch dekhna hai?"
+                else -> "Good morning $userName!"
+            }
+        }
+
+        fun getProactiveSuggestion(): String? {
+            val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            if (hour in 8..10 && timePatterns[hour]?.any { it.contains("weather") } == true) return "Aap roz subah mausam check karte ho, aaj bhi karun?"
+            if (hour in 12..14 && timePatterns[hour]?.any { it.contains("spotify") || it.contains("music") } == true) return "Lunch time! Aap music sunna pasand karte ho, lagaun?"
+            if (hour in 18..20 && appUsageCount["com.whatsapp"] ?: 0 > 5) return "Sham ho gayi! WhatsApp check karein?"
+            val topApp = appUsageCount.maxByOrNull { it.value }?.key
+            if (topApp != null && Random.nextInt(5) == 0) {
+                val appName = topApp.split(".").last()
+                return "Aap $appName zyada use karte ho, kholun kya?"
+            }
+            return null
+        }
+
+        fun getPersonalizedResponse(baseResponse: String): String {
+            val topContact = preferredContact
+            val topApp = appUsageCount.maxByOrNull { it.value }?.key?.split(".")?.last()
+            return when {
+                baseResponse.contains("call") && topContact.isNotEmpty() -> "$baseResponse (Aap $topContact ko zyada call karte ho!)"
+                baseResponse.contains("open") && topApp != null -> "$baseResponse (Aapka favourite app!)"
+                else -> baseResponse
+            }
+        }
+
+        private fun saveAllData() {
+            val editor = prefs.edit()
+            editor.putString("command_freq", JSONObject(commandFrequency as Map<*, *>).toString())
+            editor.putString("app_usage", JSONObject(appUsageCount as Map<*, *>).toString())
+            editor.putString("contact_freq", JSONObject(contactFrequency as Map<*, *>).toString())
+            editor.putString("synonyms", JSONObject(synonymMap as Map<*, *>).toString())
+            editor.putString("preferred_city", preferredCity)
+            editor.putString("preferred_music", preferredMusicApp)
+            editor.putString("preferred_contact", preferredContact)
+            editor.apply()
+        }
+
+        private fun loadAllData() {
+            try { val json = JSONObject(prefs.getString("command_freq", "{}")); json.keys().forEach { commandFrequency[it] = json.getInt(it) } } catch (e: Exception) {}
+            try { val json = JSONObject(prefs.getString("app_usage", "{}")); json.keys().forEach { appUsageCount[it] = json.getInt(it) } } catch (e: Exception) {}
+            try { val json = JSONObject(prefs.getString("contact_freq", "{}")); json.keys().forEach { contactFrequency[it] = json.getInt(it) } } catch (e: Exception) {}
+            try { val json = JSONObject(prefs.getString("synonyms", "{}")); json.keys().forEach { synonymMap[it] = json.getString(it) } } catch (e: Exception) {}
+            preferredCity = prefs.getString("preferred_city", "Delhi") ?: "Delhi"
+            preferredMusicApp = prefs.getString("preferred_music", "spotify") ?: "spotify"
+            preferredContact = prefs.getString("preferred_contact", "") ?: ""
+        }
+    }
+
+    private fun loadLearnedData() {
+        val prefs = getSharedPreferences("VayuLearning", Context.MODE_PRIVATE)
+        val historyStr = prefs.getString("conversation_history", "") ?: ""
+        if (historyStr.isNotEmpty()) conversationHistory.addAll(historyStr.split("|"))
+    }
+
+    private fun saveLearnedData() {
+        val prefs = getSharedPreferences("VayuLearning", Context.MODE_PRIVATE)
+        val historyStr = conversationHistory.takeLast(20).joinToString("|")
+        prefs.edit().putString("conversation_history", historyStr).apply()
+    }
+
+    private fun initPersonalityEngine() {
+        wittyComebacks.addAll(listOf("Arre wah! Kya baat hai sir!", "Haan haan, main samajh gaya!", "Sir, aapke jokes mast hain!", "Wah wah! Aap toh Sherlock nikle!"))
+        roasts.addAll(listOf("Sir, battery low hai aur aap commands de rahe hain!", "Sir, thoda rest lijiye!"))
+        compliments.addAll(listOf("Sir, aaj aap bade handsome lag rahe hain!", "Aap toh bade smart hain sir!"))
+    }
+
+    private fun speakWithPersonality(text: String, detectedMood: String = "neutral", utteranceId: String? = null) {
+        userMood = detectedMood
+        conversationCount++
+        conversationHistory.add("${System.currentTimeMillis()}: $text")
+        if (conversationHistory.size > 50) conversationHistory.removeAt(0)
+        if (conversationCount % 10 == 0) saveLearnedData()
+
+        val personalizedText = learningEngine.getPersonalizedResponse(text)
+        val finalText = when (personalityMode) {
+            "witty" -> makeWitty(personalizedText)
+            "savage" -> makeSavage(personalizedText)
+            "friendly" -> makeFriendly(personalizedText)
+            "flirty" -> makeFlirty(personalizedText)
+            else -> makeNormal(personalizedText)
+        }
+
+        if (conversationCount % 5 == 0 && personalityMode == "normal") {
+            speak("$finalText\n\n${wittyComebacks.random()}", utteranceId)
+        } else {
+            speak(finalText, utteranceId)
+        }
+    }
+
+    private fun makeWitty(text: String): String = if (Random.nextBoolean()) "Arre wah! $text" else text
+    private fun makeSavage(text: String): String = if (Random.nextInt(3) == 0) "${roasts.random()}\n\nAnyway, $text" else text
+    private fun makeFriendly(text: String): String = "Ji sir! $text"
+    private fun makeFlirty(text: String): String = if (Random.nextInt(4) == 0) "${compliments.random()}\n\nBy the way, $text" else text
+    private fun makeNormal(text: String): String = text
+
+    private fun detectMoodFromText(text: String): String {
+        return when {
+            text.contains("thank") || text.contains("mast") -> "happy"
+            text.contains("gussa") || text.contains("chup") -> "angry"
+            text.contains("thak") || text.contains("bore") -> "bored"
+            text.contains("wow") || text.contains("super") -> "excited"
+            text.contains("sad") || text.contains("stress") -> "sad"
+            else -> "neutral"
+        }
+    }
+
+    private fun startProactiveEngine() {
         Handler(Looper.getMainLooper()).postDelayed({
-            startVoskListening()
-        }, 1500)
+            checkTimeBasedGreetings()
+            checkProactiveAlerts()
+        }, 3000)
     }
 
-    private fun startListeningForCommand() {
-        if (!isListening) {
-            Handler(Looper.getMainLooper()).post {
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                try {
-                    speechRecognizer.startListening(intent)
-                    isListening = true
-                } catch (e: Exception) {
-                    Log.e(tag, "Google Recognizer start error: ${e.message}")
-                    restartVosk()
-                }
-            }
-        }
-    }
+    private fun checkTimeBasedGreetings() {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val minute = Calendar.getInstance().get(Calendar.MINUTE)
 
-    // --- OVERLAY UI SETUP ---
-    private fun setupOverlayUI() {
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        layoutParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
-        )
-        layoutParams?.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        layoutParams?.y = 100
-
-        val layout = LinearLayout(this)
-        layout.orientation = LinearLayout.VERTICAL
-        layout.gravity = Gravity.CENTER
-
-        val containerParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        )
-        containerParams.setMargins(50, 0, 50, 50)
-        layout.layoutParams = containerParams
-        layout.setPadding(40, 40, 40, 40)
-
-        val shape = GradientDrawable()
-        shape.shape = GradientDrawable.RECTANGLE
-        shape.cornerRadius = 60f
-        shape.setColor("#1C1C1E".toColorInt())
-        shape.setStroke(6, "#4285F4".toColorInt())
-        layout.background = shape
-
-        overlayTextView = TextView(this)
-        overlayTextView?.setTextColor(Color.WHITE)
-        overlayTextView?.textSize = 16f
-        overlayTextView?.gravity = Gravity.CENTER
-        overlayTextView?.text = "Vayu Sun Raha Hai..."
-
-        layout.addView(overlayTextView)
-        overlayView = layout
-    }
-
-    private fun showOverlay(text: String) {
-        Handler(Looper.getMainLooper()).post {
-            if (Settings.canDrawOverlays(this)) {
-                overlayTextView?.text = text
-                if (overlayView?.parent == null) {
-                    windowManager?.addView(overlayView, layoutParams)
-                }
-            } else {
-                Toast.makeText(this, "Vayu UI ke liye 'Display over other apps' permission do", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    private fun updateOverlayText(text: String) {
-        Handler(Looper.getMainLooper()).post { overlayTextView?.text = text }
-    }
-
-    private fun hideOverlay() {
-        Handler(Looper.getMainLooper()).post {
-            if (overlayView?.parent != null) {
-                windowManager?.removeView(overlayView)
-            }
-        }
-    }
-
-    // --- COMMAND HANDLING ---
-    private fun handleSpeech(text: String) {
-
-        // --- 🧹 CLEAR MEMORY (Dimaag format karna) ---
-        if (text.contains("sab bhool jao") || text.contains("clear memory") || text.contains("memory delete")) {
-            val prefs = getSharedPreferences("VayuMemory", Context.MODE_PRIVATE)
-            prefs.edit().clear().apply()
-
-            showOverlay("Memory Cleared 🧹")
-            speak("Ji sir, maine apni saari purani baatein dimaag se nikal di hain. Ab main ekdum fresh hu.")
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 4000)
-            return
-        }
-
-        // --- 🧠 SMART MEMORY FEATURE (Vayu ki Yaad-daasht) ---
-
-        // 1. YAAD RAKHNA (Storing Information)
-        if (text.contains("yaad rakh") || text.contains("note kar") || text.contains("save kar")) {
-            val contextToSave = text.replace("vayu", "")
-                .replace("yaad rakhna", "")
-                .replace("yaad rakh", "")
-                .replace("note kar lo", "")
-                .replace("note kar", "")
-                .replace("save kar lo", "")
-                .replace("save kar", "")
-                .replace("ki ", " ").trim()
-
-            if (contextToSave.isNotEmpty()) {
-                val prefs = getSharedPreferences("VayuMemory", Context.MODE_PRIVATE)
-                val currentData = prefs.getString("all_notes", "") ?: ""
-
-                // Nayi baat ko save kar dega
-                val updatedData = "$currentData | $contextToSave"
-                prefs.edit().putString("all_notes", updatedData).apply()
-
-                showOverlay("Yaad kar liya: $contextToSave")
-                speak("Ji sir, maine yaad kar liya hai.")
-            } else {
-                speak("Sir, kya yaad rakhna hai? Wo toh bataiye.")
-            }
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-            return
-        }
-
-        // 2. RECALL KARNA (Finding Information)
-        val isRecallQuestion = text.contains("kahan hai") || text.contains("kya tha") ||
-                text.contains("yaad hai") || text.contains("kya hai") ||
-                text.contains("batao") || text.contains("kaun hai") || text.contains("name kya")
-
-        if (isRecallQuestion) {
-            val query = text.replace("vayu", "")
-                .replace("kahan hai", "").replace("kya tha", "")
-                .replace("yaad hai", "").replace("kya hai", "")
-                .replace("batao", "").replace("kaun hai", "")
-                .replace("name kya hai", "").replace("naam kya hai", "")
-                .replace("mera", "").replace("meri", "").trim()
-
-            if (query.isNotEmpty() && query.length > 2) {
-                val prefs = getSharedPreferences("VayuMemory", Context.MODE_PRIVATE)
-                val allNotes = prefs.getString("all_notes", "") ?: ""
-
-                val noteList = allNotes.split("|")
-                var foundNote = ""
-
-                // Smart Search: Jo words tumne bole, unhe alag-alag check karega
-                val searchWords = query.split(" ").filter { it.length > 2 }
-                for (note in noteList) {
-                    for (word in searchWords) {
-                        if (note.contains(word, ignoreCase = true) && note.isNotBlank()) {
-                            foundNote = note.trim()
-                            break
-                        }
-                    }
-                    if (foundNote.isNotEmpty()) break
-                }
-
-                // Agar memory mein mil gaya, toh yahan ruk jayega aur bata dega
-                if (foundNote.isNotEmpty()) {
-                    showOverlay("Memory Found: $foundNote")
-                    speak("Sir, mujhe yaad hai: $foundNote")
-                    Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 5000)
-                    return // 🚨 STOP HERE (Nvidia ke paas nahi jayega)
-                }
-            }
-        }
-
-        // Agar memory mein nahi mila, toh code apne aap aage jayega aur Nvidia AI answer dega!
-
-
-        // --- FIND MY PHONE (Kider hai tu) ---
-        if (text.contains("kahan ho") || text.contains("kaha ho") || text.contains("kider hai") || text.contains("kidhar hai") || text.contains("kidhar ho") || text.contains("kaha hai tu") || text.contains("dhoondho") || text.contains("where are you")) {
-            showOverlay("Main yahan hu sir! 🚨")
-
-            // Volume full karega taaki aawaz zor se aaye
-            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxVol, 0)
-            val maxAlarmVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxAlarmVol, 0)
-
-            speak("Main yahan hu sir! Aawaz suniye meri!")
-
-            // Thoda ruk ke siren aur flashlight blink karega
-            Handler(Looper.getMainLooper()).postDelayed({
-                playSiren()
-                blinkFlashlight(10) // 10 baar jal-bujh karegi
-            }, 1500)
-
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 5000)
-            return
-        }
-
-        // --- BATTERY CHECKER & EASTER EGG ---
-        if (text.contains("battery") || text.contains("charge") || text.contains("betry") || text.contains("bateri")) {
-            val batteryStatus: Intent? = IntentFilter(Intent.ACTION_BATTERY_CHANGED).let { ifilter ->
-                applicationContext.registerReceiver(null, ifilter)
-            }
-            val level: Int = batteryStatus?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-            val scale: Int = batteryStatus?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-            val batteryPct = (level * 100 / scale.toFloat()).toInt()
-
-            if (batteryPct <= 15) {
-                showOverlay("Battery: $batteryPct%\nWARNING!")
-                speak("Sir, phone ki battery sirf $batteryPct percent bachi hai, jaldi charge par lagao warna main mar jaunga!")
-            } else {
-                showOverlay("Battery: $batteryPct%")
-                speak("Sir, abhi $batteryPct percent battery bachi hai.")
-            }
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 4000)
-            return
-        }
-
-        // --- FAKE TEST MESSAGE (Simulation) ---
-        if (text.contains("test message") || text.contains("check message") || text.contains("demo message")) {
-            val prefs = getSharedPreferences("VayuPrefs", Context.MODE_PRIVATE)
-            prefs.edit().putString("last_msg_sender", "Tony Stark")
-                .putString("last_msg_text", "Bhai Lucky, tera Vayu AI ekdum aag laga raha hai! Proud of you!")
-                .apply()
-
-            showOverlay("Test Message Aaya...")
-            speak("Sir, Tony Stark ka message aaya hai.")
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 4000)
-            return
-        }
-
-        // --- MESSAGE PADHNE WALI COMMAND ---
-        if (text.contains("kya message") || text.contains("kya msg") || text.contains("padh") || text.contains("kya likha")) {
-            val prefs = getSharedPreferences("VayuPrefs", Context.MODE_PRIVATE)
-            val lastSender = prefs.getString("last_msg_sender", "") ?: ""
-            val lastMsg = prefs.getString("last_msg_text", "") ?: ""
-
-            if (lastSender.isNotEmpty() && lastMsg.isNotEmpty()) {
-                showOverlay("$lastSender ka message padh raha hu...")
-                speak("Sir, $lastSender ne likha hai: $lastMsg")
-                prefs.edit().remove("last_msg_sender").remove("last_msg_text").apply()
-            } else {
-                speak("Sir, abhi koi naya message nahi hai.")
-            }
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 5000)
-            return
-        }
-
-        // --- EASTER EGG (Creator) ---
-        val askAboutCreator = text.contains("kisne banaya") || text.contains("owner kaun") ||
-                text.contains("founder kaun") || text.contains("creator kaun") ||
-                text.contains("tumhara malik") || text.contains("banaya kisne") ||
-                text.contains("tera baap") || text.contains("tumhara boss")
-
-        if (askAboutCreator) {
-            val reply = "Mujhe Rudrapratap Singh ne banaya hai. Wo ek bohot hi brilliant developer, aur mere boss hain. Main sirf unhi ke commands follow karta hu."
-            showOverlay("Owner: Rudrapratap Singh")
-            speak(reply)
+        if (hour in 6..10 && !morningGreetingDone) {
+            morningGreetingDone = true; afternoonGreetingDone = false; eveningGreetingDone = false; nightGreetingDone = false
+            showOverlay("☀️ ${learningEngine.getSmartGreeting().take(30)}...")
+            speakWithPersonality(learningEngine.getSmartGreeting(), "excited")
             Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 6000)
             return
         }
-
-        // --- ALARM & TIMER FEATURE ---
-        if (text.contains("timer") || text.contains("timar")) {
-            val match = Regex("\\d+").find(text)
-            if (match != null) {
-                val minutes = match.value.toInt()
-                showOverlay("$minutes minute ka timer laga raha hu...")
-                speak("Ji sir, $minutes minute ka timer laga raha hu.")
-
-                val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                    putExtra(AlarmClock.EXTRA_LENGTH, minutes * 60)
-                    putExtra(AlarmClock.EXTRA_MESSAGE, "Vayu Timer")
-                    putExtra(AlarmClock.EXTRA_SKIP_UI, false)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                try { startActivity(intent) } catch(e: Exception) { speak("Sir, timer set karne mein problem aa rahi hai.") }
-                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-                return
-            }
-        }
-
-        if (text.contains("alarm")) {
-            val match = Regex("\\d+").find(text)
-            if (match != null) {
-                var hour = match.value.toInt()
-                if (text.contains("shaam") || text.contains("raat") || text.contains("pm")) {
-                    if (hour < 12) hour += 12
-                }
-                showOverlay("Alarm set kar raha hu...")
-                speak("Ji sir, alarm set kar raha hu.")
-
-                val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                    putExtra(AlarmClock.EXTRA_HOUR, hour)
-                    putExtra(AlarmClock.EXTRA_MINUTES, 0)
-                    putExtra(AlarmClock.EXTRA_MESSAGE, "Vayu Alarm")
-                    putExtra(AlarmClock.EXTRA_SKIP_UI, false)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                try { startActivity(intent) } catch(e: Exception) { speak("Sir, alarm set karne mein problem aa rahi hai.") }
-                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-                return
-            }
-        }
-
-        // --- HARDWARE CONTROLS (FLASHLIGHT & VOLUME) ---
-        if (text.contains("flashlight") || text.contains("torch") || text.contains("टॉर्च") || text.contains("फ्लैशलाइट")) {
-            val turnOn = text.contains("on") || text.contains("chalu") || text.contains("चालू") || text.contains("जला")
-            val turnOff = text.contains("off") || text.contains("band") || text.contains("बंद") || text.contains("बुझा")
-
-            if (turnOn) {
-                showOverlay("Flashlight ON kar raha hu...")
-                speak("Ji sir, flashlight chalu kar di hai.")
-                toggleFlashlight(true)
-                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-                return
-            } else if (turnOff) {
-                showOverlay("Flashlight OFF kar raha hu...")
-                speak("Ji sir, flashlight band kar di hai.")
-                toggleFlashlight(false)
-                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-                return
-            }
-        }
-
-        if (text.contains("volume") || text.contains("sound") || text.contains("aawaz") || text.contains("आवाज")) {
-            if (text.contains("full") || text.contains("badha") || text.contains("jyada") || text.contains("तेज") || text.contains("max")) {
-                showOverlay("Volume FULL kar raha hu...")
-                speak("Ji sir, volume full kar di hai.")
-                setVolumeLevel("full")
-                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-                return
-            } else if (text.contains("mute") || text.contains("zero") || text.contains("band") || text.contains("बंद")) {
-                showOverlay("Volume MUTE kar raha hu...")
-                speak("Ji sir, aawaz mute kar di hai.")
-                setVolumeLevel("mute")
-                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-                return
-            } else if (text.contains("half") || text.contains("kam") || text.contains("कम") || text.contains("aadha")) {
-                showOverlay("Volume HALF kar raha hu...")
-                speak("Ji sir, volume aadhi kar di hai.")
-                setVolumeLevel("half")
-                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-                return
-            }
-        }
-
-        // --- FILES ---
-        if (text.contains("file") || text.contains("document") || text.contains("pdf") || text.contains("photo")) {
-            val isOpening = text.contains("open") || text.contains("khol") || text.contains("dikha")
-            val keyword = text.replace("vayu", "").replace("bhaiyu", "")
-                .replace("naam", "").replace("ka", "").replace("ki", "").replace("hai", "")
-                .replace("download", "").replace("mein", "").replace("folder", "")
-                .replace("usko", "").replace("isko", "").replace("karo", "").replace("kar", "")
-                .replace("file", "").replace("document", "").replace("photo", "").replace("pdf", "")
-                .replace("dhoondh", "").replace("search", "")
-                .replace("open", "").replace("khol", "").replace("dikha", "")
-                .replace("send", "").replace("bhej", "").replace("share", "")
-                .trim()
-
-            if (keyword.isNotEmpty()) {
-                val action = if (isOpening) "open" else "share"
-                showOverlay("File '$keyword' dhoondh raha hu...")
-                searchFileAndAction(keyword, action)
-                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 4000)
-                return
-            }
-        }
-
-        // --- MEDIA & APPS ---
-        if (text.contains("youtube") && (text.contains("laga") || text.contains("play") || text.contains("gaana") || text.contains("song"))) {
-            val query = text.replace("youtube", "").replace("par", "").replace("jakar", "").replace("laga", "").replace("play", "").replace("karo", "").replace("vayu", "").trim()
-            showOverlay("YouTube par '$query' chala raha hu...")
-            speak("Ji sir, YouTube par $query chala raha hu.")
-            playOnYouTube(query)
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
+        if (hour in 12..14 && !afternoonGreetingDone) {
+            afternoonGreetingDone = true
+            val msg = learningEngine.getProactiveSuggestion() ?: "Sir, dopahar ke 12 baj gaye hain. Kuch khaya peeya?"
+            showOverlay("🍽️ Lunch Time!")
+            speakWithPersonality(msg, "friendly")
+            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 5000)
             return
         }
-
-        if (text.contains("spotify") && (text.contains("laga") || text.contains("play") || text.contains("gaana") || text.contains("song"))) {
-            val query = text.replace("spotify", "").replace("par", "").replace("jakar", "").replace("laga", "").replace("play", "").replace("karo", "").replace("vayu", "").trim()
-            showOverlay("Spotify par '$query' play kar raha hu...")
-            speak("Ji sir, Spotify par $query play kar raha hu.")
-            playOnSpotify(query)
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
+        if (hour in 18..20 && !eveningGreetingDone) {
+            eveningGreetingDone = true
+            val msg = learningEngine.getProactiveSuggestion() ?: "Good evening sir! Din bhar kaam kiya, ab thoda rest karein."
+            showOverlay("🌙 Good Evening!")
+            speakWithPersonality(msg, "friendly")
+            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 5000)
             return
         }
-
-        if (text.contains("call") && text.contains("whatsapp")) {
-            val name = text.replace("whatsapp", "").replace("par", "").replace("ko", "").replace("call", "").replace("laga", "").replace("karo", "").replace("vayu", "").trim()
-            showOverlay("WhatsApp call laga raha hu...")
-            makeWhatsAppCall(name)
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
+        if (hour in 22..23 && !nightGreetingDone) {
+            nightGreetingDone = true
+            showOverlay("😴 Sleep Time!")
+            speakWithPersonality("Sir, raat ke 10 baj gaye hain. Phone chhod ke so jaiye!", "friendly")
+            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 5000)
             return
         }
-
-        if (text.contains("call") || text.contains("phone")) {
-            val name = text.replace("ko", "").replace("call", "").replace("laga", "").replace("karo", "").replace("vayu", "").replace("phone", "").trim()
-            showOverlay("Call laga raha hu...")
-            makeNormalCall(name)
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-            return
-        }
-
-        if (text.contains("open") || text.contains("kholo")) {
-            if (text.contains("whatsapp")) { showOverlay("WhatsApp open kar raha hu..."); openApp("com.whatsapp", "WhatsApp"); Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000); return }
-            if (text.contains("youtube")) { showOverlay("YouTube open kar raha hu..."); openApp("com.google.android.youtube", "YouTube"); Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000); return }
-            if (text.contains("instagram")) { showOverlay("Instagram open kar raha hu..."); openApp("com.instagram.android", "Instagram"); Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000); return }
-
-            for ((appName, packageName) in allInstalledApps) {
-                if (text.contains(appName)) {
-                    showOverlay("$appName open kar raha hu...")
-                    openApp(packageName, appName)
-                    Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000)
-                    return
-                }
-            }
-            showOverlay("App nahi mili!")
-            speak("Sir, ye app nahi mili.")
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 2000)
-            return
-        }
-
-        if (text.contains("message") || text.contains("whatsapp")) {
-            showOverlay("Message bhej raha hu...")
-            searchContactAndSend(text)
-            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-            return
-        }
-
-        // --- NVIDIA AI ---
-        if (text.length >= 10 && !text.contains("message") && !text.contains("call") && !text.contains("file") && !text.contains("document") && !text.contains("pdf")) {
-            val query = text.replace("vayu", "").replace("bhaiyu", "").trim()
-            if (query.isNotEmpty()) {
-                showOverlay("Sawal: $query\nVayu soch raha hai...")
-                speak("Ek second sir...")
-                callNvidiaAi(query)
-                return
-            }
-        }
-
-        hideOverlay()
-    }
-
-    // --- FIND MY PHONE HELPER FUNCTIONS ---
-    private fun playSiren() {
-        try {
-            var alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            if (alarmUri == null) alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-
-            ringtone = RingtoneManager.getRingtone(applicationContext, alarmUri)
-            ringtone?.play()
-
-            // 10 second baad alarm apne aap band ho jayega
-            Handler(Looper.getMainLooper()).postDelayed({
-                ringtone?.stop()
-            }, 10000)
-        } catch (e: Exception) {
-            Log.e(tag, "Ringtone error: ${e.message}")
+        if (hour == 0 && minute == 0) {
+            morningGreetingDone = false; afternoonGreetingDone = false; eveningGreetingDone = false; nightGreetingDone = false
+            batteryWarning15Done = false; batteryWarning5Done = false
         }
     }
 
-    private fun blinkFlashlight(times: Int) {
-        val cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        try {
-            val cameraId = cameraManager.cameraIdList[0]
-            Thread {
-                for (i in 0 until times) {
-                    try {
-                        cameraManager.setTorchMode(cameraId, true)
-                        Thread.sleep(300) // Jalega
-                        cameraManager.setTorchMode(cameraId, false)
-                        Thread.sleep(300) // Bujhega
-                    } catch (e: Exception) {}
-                }
-            }.start()
-        } catch (e: Exception) {}
-    }
-    // ------------------------------------------------
-
-    // --- HARDWARE HELPER FUNCTIONS ---
-    private fun toggleFlashlight(status: Boolean) {
-        try {
-            val cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val cameraId = cameraManager.cameraIdList[0] // 0 is usually the back camera flash
-            cameraManager.setTorchMode(cameraId, status)
-        } catch (e: Exception) {
-            Log.e(tag, "Flashlight error: ${e.message}")
-            speak("Sir, camera error ki wajah se flashlight nahi khul rahi.")
+    private fun handleProactiveBattery(batteryPct: Int, isCharging: Boolean) {
+        if (batteryPct <= 15 && batteryPct > 5 && !batteryWarning15Done && !isCharging) {
+            batteryWarning15Done = true
+            showOverlay("⚠️ Battery Low: $batteryPct%")
+            speakWithPersonality("Warning sir! Battery sirf $batteryPct percent bachi hai. Jaldi charger lagao!", "sad")
+            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 6000)
+        }
+        if (batteryPct <= 5 && !batteryWarning5Done && !isCharging) {
+            batteryWarning5Done = true
+            showOverlay("🚨 CRITICAL: $batteryPct%")
+            speakWithPersonality("Emergency sir! Battery sirf $batteryPct percent bachi hai! Abhi charger lagao!", "sad")
+            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 6000)
+        }
+        if (isCharging && lastBatteryPct < 100 && batteryPct >= 100) {
+            showOverlay("🔋 Fully Charged!")
+            speakWithPersonality("Sir, phone 100 percent charge ho gaya hai. Charger nikal do!", "happy")
+            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 5000)
+        }
+        if (isCharging && batteryPct > 20) {
+            batteryWarning15Done = false
+            batteryWarning5Done = false
         }
     }
 
-    private fun setVolumeLevel(level: String) {
-        try {
-            val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            when (level) {
-                "full" -> audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxVolume, 0)
-                "mute" -> audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-                "half" -> audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxVolume / 2, 0)
-            }
-        } catch (e: Exception) {
-            Log.e(tag, "Volume error: ${e.message}")
+    private fun checkProactiveAlerts() {
+        if (screenOnTime > 4 * 60 * 60 * 1000 && isScreenOn) {
+            showOverlay("👀 Eye Rest Reminder")
+            speakWithPersonality("Sir, aap 4 ghante se screen dekh rahe hain. Aankhon ko rest do!", "friendly")
+            screenOnTime = 0
+            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 5000)
         }
-    }
-
-
-    // --- ACTION FUNCTIONS ---
-    @SuppressLint("Range")
-    private fun searchFileAndAction(keyword: String, action: String) {
-        Thread {
-            var fileUri: Uri? = null
-            var exactFileName = ""
-            var mimeType = "*/*"
-
-            val urisToSearch = listOfNotNull(
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.Downloads.EXTERNAL_CONTENT_URI else null,
-                MediaStore.Files.getContentUri("external")
-            )
-
-            for (searchUri in urisToSearch) {
-                if (fileUri != null) break
-                val projection = arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.DISPLAY_NAME, MediaStore.Files.FileColumns.MIME_TYPE)
-                val selection = "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?"
-                val selectionArgs = arrayOf("%$keyword%")
-
-                try {
-                    val cursor = contentResolver.query(searchUri, projection, selection, selectionArgs, null)
-                    cursor?.use {
-                        if (it.moveToFirst()) {
-                            val id = it.getLong(it.getColumnIndex(MediaStore.Files.FileColumns._ID))
-                            exactFileName = it.getString(it.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME))
-                            mimeType = it.getString(it.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)) ?: "*/*"
-                            fileUri = Uri.withAppendedPath(searchUri, id.toString())
-                        }
-                    }
-                } catch (e: Exception) { e.printStackTrace() }
-            }
-
-            Handler(Looper.getMainLooper()).post {
-                if (fileUri != null) {
-                    if (action == "open") {
-                        speak("Ji sir, $exactFileName open kar raha hu.")
-                        updateOverlayText("Open kar raha hu: $exactFileName")
-                        val openIntent = Intent(Intent.ACTION_VIEW)
-                        openIntent.setDataAndType(fileUri, mimeType)
-                        openIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                        try { startActivity(openIntent) } catch (e: Exception) { speak("Sir, is file ko open karne wali koi app nahi mili.") }
-                    } else {
-                        speak("Ji sir, $exactFileName mil gayi. Share kar raha hu.")
-                        updateOverlayText("Share kar raha hu: $exactFileName")
-                        val shareIntent = Intent(Intent.ACTION_SEND)
-                        shareIntent.type = mimeType
-                        shareIntent.putExtra(Intent.EXTRA_STREAM, fileUri)
-                        shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        val chooser = Intent.createChooser(shareIntent, "File share karein").apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                        try { startActivity(chooser) } catch (e: Exception) { speak("Sir, share karne mein problem aayi.") }
-                    }
-                } else {
-                    speak("Sir, mujhe '$keyword' naam ki koi file nahi mili.")
-                    updateOverlayText("File nahi mili: $keyword")
-                }
-            }
-        }.start()
-    }
-
-    private fun callNvidiaAi(query: String) {
-        Thread {
-            try {
-                val apiKey = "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"
-                val url = URL("https://integrate.api.nvidia.com/v1/chat/completions")
-                val connection = url.openConnection() as HttpURLConnection
-                connection.requestMethod = "POST"
-                connection.setRequestProperty("Authorization", "Bearer $apiKey")
-                connection.setRequestProperty("Content-Type", "application/json")
-                connection.doOutput = true
-
-                val jsonBody = JSONObject()
-                jsonBody.put("model", "meta/llama-3.1-8b-instruct")
-
-                val messageArray = JSONArray()
-                val messageObj = JSONObject()
-                messageObj.put("role", "user")
-                val prompt = "Tumhara naam Vayu hai. Tum ek smart AI assistant ho. Sirf Hindi ya Hinglish mein 2-3 line mein point to point jawab do. Sawal: $query"
-                messageObj.put("content", prompt)
-                messageArray.put(messageObj)
-                jsonBody.put("messages", messageArray)
-                jsonBody.put("max_tokens", 150)
-
-                val outputStreamWriter = OutputStreamWriter(connection.outputStream)
-                outputStreamWriter.write(jsonBody.toString())
-                outputStreamWriter.flush()
-                outputStreamWriter.close()
-
-                if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                    val responseString = connection.inputStream.bufferedReader().use { it.readText() }
-                    val choices = JSONObject(responseString).getJSONArray("choices")
-                    if (choices.length() > 0) {
-                        var replyText = choices.getJSONObject(0).getJSONObject("message").getString("content").replace("*", "").replace("#", "")
-                        updateOverlayText("Jawab: $replyText")
-                        Handler(Looper.getMainLooper()).post { speak(replyText) }
-                        Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 6000)
-                    } else {
-                        updateOverlayText("Jawab nahi mila.")
-                        Handler(Looper.getMainLooper()).post { speak("Sir, mujhe iska jawab nahi mil paya.") }
-                        Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-                    }
-                } else {
-                    updateOverlayText("Server error.")
-                    Handler(Looper.getMainLooper()).post { speak("Sir, server mein thodi problem aa rahi hai.") }
-                    Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-                }
-                connection.disconnect()
-            } catch (e: Exception) {
-                e.printStackTrace()
-                updateOverlayText("Internet connection error.")
-                Handler(Looper.getMainLooper()).post { speak("Sir, internet se connect nahi ho pa raha.") }
-                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 3000)
-            }
-        }.start()
-    }
-
-    private fun playOnYouTube(query: String) {
-        val intent = Intent(Intent.ACTION_VIEW, "https://www.youtube.com/results?search_query=$query".toUri())
-        intent.setPackage("com.google.android.youtube")
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try { startActivity(intent) } catch (e: Exception) { speak("Sir, YouTube install nahi hai.") }
-    }
-
-    private fun playOnSpotify(query: String) {
-        val intent = Intent(Intent.ACTION_VIEW, "spotify:search:$query".toUri())
-        intent.setPackage("com.spotify.music")
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try { startActivity(intent) } catch (e: Exception) { speak("Sir, Spotify install nahi hai.") }
-    }
-
-    private fun openApp(packageName: String, appName: String) {
-        speak("Ji sir, $appName open kar raha hu.")
-        try {
-            val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-            if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                startActivity(launchIntent)
-            }
-        } catch (e: Exception) { speak("Sir, app kholne ki permission nahi hai.") }
-    }
-
-    @SuppressLint("Range")
-    private fun makeNormalCall(contactName: String) {
-        var phoneNumber: String? = null
-        var exactName: String? = null
-        val cursor = contentResolver.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI, arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER), null, null, null)
-        cursor?.use {
-            while (it.moveToNext()) {
-                val name = it.getString(it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)).lowercase(Locale.ENGLISH)
-                val firstName = name.split(" ")[0]
-                if ((firstName.length >= 3 && contactName.contains(firstName)) || name.contains(contactName)) {
-                    phoneNumber = it.getString(it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER))
-                    exactName = name
-                    break
-                }
-            }
+        val suggestion = learningEngine.getProactiveSuggestion()
+        if (suggestion != null && Random.nextInt(8) == 0) {
+            showOverlay("💡 Smart Suggestion")
+            speakWithPersonality(suggestion, "friendly")
+            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay() }, 5000)
         }
-        if (phoneNumber != null) {
-            speak("Ji sir, $exactName ko call laga raha hu.")
-            val intent = Intent(Intent.ACTION_CALL)
-            intent.data = "tel:$phoneNumber".toUri()
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            try { startActivity(intent) } catch (e: Exception) { speak("Sir, call karne ki permission nahi hai.") }
-        } else {
-            speak("Sir, aapke phone mein is naam ka contact nahi mila.")
-        }
-    }
-
-    @SuppressLint("Range")
-    private fun makeWhatsAppCall(contactName: String) {
-        var foundId: String? = null
-        var exactName: String? = null
-        val cursor = contentResolver.query(
-            ContactsContract.Data.CONTENT_URI,
-            arrayOf(ContactsContract.Data._ID, ContactsContract.Data.DISPLAY_NAME, ContactsContract.Data.MIMETYPE),
-            ContactsContract.Data.MIMETYPE + " = ?", arrayOf("vnd.android.cursor.item/vnd.com.whatsapp.voip.call"), null
-        )
-        cursor?.use {
-            while (it.moveToNext()) {
-                val name = it.getString(it.getColumnIndex(ContactsContract.Data.DISPLAY_NAME)).lowercase(Locale.ENGLISH)
-                val firstName = name.split(" ")[0]
-                if ((firstName.length >= 3 && contactName.contains(firstName)) || name.contains(contactName)) {
-                    foundId = it.getString(it.getColumnIndex(ContactsContract.Data._ID))
-                    exactName = name
-                    break
-                }
-            }
-        }
-        if (foundId != null) {
-            speak("Ji sir, $exactName ko WhatsApp call laga raha hu.")
-            val intent = Intent(Intent.ACTION_VIEW)
-            intent.setDataAndType("content://com.android.contacts/data/$foundId".toUri(), "vnd.android.cursor.item/vnd.com.whatsapp.voip.call")
-            intent.setPackage("com.whatsapp")
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            try { startActivity(intent) } catch (e: Exception) {}
-        } else { speak("Sir, WhatsApp par is naam ka contact nahi mila.") }
-    }
-
-    @SuppressLint("Range")
-    private fun searchContactAndSend(spokenText: String) {
-        var phoneNumber: String? = null
-        var matchedName: String? = null
-        var extractedMessage = "Aapse baat karna chahte hain."
-
-        val sharedPrefs = getSharedPreferences("VayuPrefs", Context.MODE_PRIVATE)
-        val senderName = sharedPrefs.getString("user_name", "Lucky") ?: "Lucky"
-
-        val splitKeywords = listOf("message kar ki ", "message karo ki ", "bol ki ", "bhej ki ", " ki ")
-        var foundKeyword = false
-
-        for (keyword in splitKeywords) {
-            if (spokenText.contains(keyword)) {
-                extractedMessage = spokenText.substringAfter(keyword).trim()
-                foundKeyword = true
-                break
-            }
-        }
-
-        if (!foundKeyword) {
-            val fallbackKeywords = listOf("message karo ", "message kar ", "message bhej ")
-            for (keyword in fallbackKeywords) {
-                if (spokenText.contains(keyword)) {
-                    val potentialMsg = spokenText.substringAfter(keyword).trim()
-                    if (potentialMsg.isNotEmpty()) {
-                        extractedMessage = potentialMsg
-                        break
-                    }
-                }
-            }
-        }
-
-        val finalMessageToSend = "Vayu ne message bheja hai $senderName ki taraf se: $extractedMessage"
-        val textBeforeMessage = spokenText.substringBefore("message").trim()
-
-        val cursor = contentResolver.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI, arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER), null, null, null)
-        cursor?.use {
-            while (it.moveToNext()) {
-                val fullName = it.getString(it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)).lowercase(Locale.ENGLISH)
-                val firstName = fullName.split(" ")[0]
-
-                if (firstName.length >= 3 && textBeforeMessage.contains(firstName)) {
-                    phoneNumber = it.getString(it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER))
-                    matchedName = fullName
-                    break
-                }
-            }
-        }
-
-        if (phoneNumber != null && matchedName != null) {
-            speak("Ji sir, $matchedName ko message bhej raha hu.")
-            @Suppress("ApplySharedPref")
-            sharedPrefs.edit().putBoolean("vayu_sending_msg", true).commit()
-
-            var finalNumber = phoneNumber!!.replace("\\s".toRegex(), "").replace("-", "").replace("+", "")
-            if (finalNumber.length == 10) finalNumber = "91$finalNumber"
-            sendWhatsApp(finalNumber, finalMessageToSend)
-        } else {
-            speak("Sir, mujhe aapke contacts mein aisi koi detail nahi mili.")
-        }
-    }
-
-    private fun sendWhatsApp(number: String, message: String) {
-        val intent = Intent(Intent.ACTION_VIEW)
-        intent.data = "https://api.whatsapp.com/send?phone=$number&text=$message".toUri()
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        startActivity(intent)
     }
 
     private fun loadAllApps() {
@@ -1021,8 +725,1158 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
         val packages = pm.getInstalledApplications(PackageManager.GET_META_DATA)
         for (app in packages) {
             if (pm.getLaunchIntentForPackage(app.packageName) != null) {
-                val appName = pm.getApplicationLabel(app).toString().lowercase(Locale.ENGLISH)
-                allInstalledApps[appName] = app.packageName
+                allInstalledApps[pm.getApplicationLabel(app).toString().lowercase(Locale.ENGLISH)] = app.packageName
+            }
+        }
+    }
+
+    private fun initVosk() {
+        // 🔥 NAYA: Manual Copy
+        copyAssetsToFiles(this)
+
+        showOverlay("Vosk Model load ho raha hai...")
+        StorageService.unpack(this, "model-hi", "model",
+            { model: Model ->
+                voskModel = model
+
+                try {
+                    // Ab hum jante hain ki file yahan hai
+                    val spkPath = filesDir.absolutePath + "/model-hi/spk_model"
+                    val spkFolder = java.io.File(spkPath)
+
+                    if (spkFolder.exists()) {
+                        voskSpkModel = org.vosk.SpeakerModel(spkPath)
+                        Log.d("VayuDebug", "Speaker Model Loaded Successfully!")
+                    } else {
+                        Log.e("VayuDebug", "Still not found at: $spkPath")
+                    }
+                } catch (e: Exception) {
+                    Log.e("VayuDebug", "Error: ${e.message}")
+                }
+                hideOverlay()
+                startVoskListening()
+            },
+            { e -> updateOverlayText("Error!") }
+        )
+    }
+    // 🔥 Optimized Mic & Vosk Loop 🔥
+    private fun startVoskListening() {
+        if (voskModel == null) return
+        
+        // Purane loop/service ko band karo
+        stopVosk()
+
+        val spk = voskSpkModel
+        val recognizer = if (spk != null) {
+            Recognizer(voskModel, 16000.0f, spk)
+        } else {
+            Recognizer(voskModel, 16000.0f)
+        }
+
+        // 3. Vosk ko Lightweight Mode mein dalo (CPU Saver)
+        recognizer.setWords(false)
+        recognizer.setPartialWords(false)
+
+        voskJob = serviceScope.launch(Dispatchers.IO) {
+            var audioRecord: AudioRecord? = null
+            try {
+                // 1. Ek hi buffer ko reuse karo (Memory & Battery saver)
+                val bufferSize = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                val audioBuffer = ByteArray(bufferSize * 2)
+
+                // 2. VOICE_RECOGNITION use karo (Hardware Optimization)
+                audioRecord = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    16000,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize * 2
+                )
+
+                audioRecord.startRecording()
+                Log.d(tag, "Vosk Optimized Loop Started")
+
+                while (isActive) {
+                    // Agar Google SR chal raha hai (isListening == true), toh Vosk ko pause karo
+                    if (isListening) {
+                        delay(500)
+                        continue
+                    }
+
+                    val bytesRead = audioRecord.read(audioBuffer, 0, audioBuffer.size)
+                    if (bytesRead > 0) {
+                        val isFinal = recognizer.acceptWaveForm(audioBuffer, bytesRead)
+                        withContext(Dispatchers.Main) {
+                            if (isFinal) checkWakeWord(recognizer.result)
+                            else checkWakeWord(recognizer.partialResult)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(tag, "Vosk Loop Error: ${e.message}")
+            } finally {
+                try {
+                    audioRecord?.stop()
+                    audioRecord?.release()
+                } catch (e: Exception) {}
+            }
+        }
+    }
+
+    private fun stopVosk() {
+        voskJob?.cancel()
+        voskJob = null
+        try {
+            voskSpeechService?.cancel()
+            voskSpeechService?.shutdown()
+            voskSpeechService = null
+        } catch (e: Exception) {}
+    }
+
+    private fun onWakeWordDetected() {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val greeting = when (hour) {
+            in 5..11 -> "Good morning $userName! ☀️"
+            in 12..16 -> "Good afternoon $userName! 🌤️"
+            in 17..21 -> "Good evening $userName! 🌙"
+            else -> "Working late $userName? 💻"
+        }
+        showOverlay("Vayu sun raha hai...")
+        speak(greeting)
+        Handler(Looper.getMainLooper()).postDelayed({ startListeningForCommand() }, 2500)
+    }
+
+    private fun initializeSpeechRecognizerForCommands() {
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        speechRecognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) { updateOverlayText("Boliye $userName... 🎤") }
+            override fun onBeginningOfSpeech() { updateOverlayText("Sun raha hoon... 👂") }
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() { updateOverlayText("Soch raha hoon... 🤔") }
+
+            override fun onError(error: Int) {
+                isListening = false
+                try {
+                    learningEngine.learnCommand(lastCommand, false, "error_$error")
+                } catch (e: Exception) {}
+
+                if (CallCommandHandler.isCallActive && CallCommandHandler.isRinging) {
+                    Handler(Looper.getMainLooper()).postDelayed({ startListeningForCommand() }, 500)
+                    return
+                }
+
+                when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH -> speakWithPersonality("$userName, maine kuch suna nahi. Kripya dobara boliye.", "friendly")
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> speakWithPersonality("$userName, time khatam ho gaya.", "friendly")
+                    else -> speakWithPersonality("$userName, kuch technical problem aa gayi.", "witty")
+                }
+                Handler(Looper.getMainLooper()).postDelayed({ hideOverlay(); restartVosk() }, 3000)
+            }
+
+            override fun onResults(results: Bundle?) {
+                isListening = false
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                if (!matches.isNullOrEmpty()) {
+                    val spokenText = matches[0].lowercase(Locale.ENGLISH)
+                    updateOverlayText("Samajha: $spokenText")
+
+                    // ==========================================
+                    // 🔥 THE ROOT-LEVEL CHECKPOST (TOLL PLAZA) 🔥
+                    // ==========================================
+                    if (SmartModeInterceptor.isSmartModeActivation(spokenText)) {
+                        android.util.Log.e("VAYU_DEBUG", "🚨 CHECKPOST: Smart Mode ON intercepted at Root!")
+                        com.example.vayuai.SmartModeManager.isSmartModeActive = true
+                        speakWithPersonality("Smart mode activated sir. Main lagataar sun rahi hoon.", "friendly")
+                        // Mic ko dobara lagataar sunne ke liye chalu karo
+                        Handler(Looper.getMainLooper()).postDelayed({ startListeningForCommand() }, 3000)
+                        return // 🛑 RAASHTA BLOCK! Iske aage API tak nahi jayega.
+                    }
+
+                    if (SmartModeInterceptor.isSmartModeDeactivation(spokenText)) {
+                        android.util.Log.e("VAYU_DEBUG", "🚨 CHECKPOST: Smart Mode OFF intercepted at Root!")
+                        com.example.vayuai.SmartModeManager.isSmartModeActive = false
+                        speakWithPersonality("Smart mode deactivated sir. Main standby mein jaa rahi hoon.", "friendly")
+                        // Overlay chupao aur offline Vosk par wapas jao
+                        Handler(Looper.getMainLooper()).postDelayed({ hideOverlay(); restartVosk() }, 3000)
+                        return // 🛑 RAASHTA BLOCK!
+                    }
+                    // ==========================================
+
+                    if (CallCommandHandler.isCallActive && CallCommandHandler.isRinging) {
+                        handleSpeech(spokenText, detectMoodFromText(spokenText))
+                        if (CallCommandHandler.isRinging) {
+                            Handler(Looper.getMainLooper()).postDelayed({ startListeningForCommand() }, 1000)
+                        }
+                        return
+                    }
+
+                    if (spokenText.contains("chup") || spokenText.contains("so ja") || spokenText.contains("stop")) {
+                        isWaitingForConfirmation = false
+                        speakWithPersonality("Theek hai Sir, main chup ho jaata hoon.", "friendly")
+                        Handler(Looper.getMainLooper()).postDelayed({ hideOverlay(); restartVosk() }, 3000)
+                        return
+                    }
+
+                    if (isWaitingForConfirmation) {
+                        isWaitingForConfirmation = false
+                        if (spokenText.contains("haa") || spokenText.contains("yes") || spokenText.contains("ha")) {
+                            speakWithPersonality("Ji Sir, boliye kya karun?", "friendly")
+                            Handler(Looper.getMainLooper()).postDelayed({ startListeningForCommand() }, 2500)
+                            return
+                        } else if (spokenText.contains("nahi") || spokenText.contains("no")) {
+                            speakWithPersonality("Theek hai Sir, standing by.", "friendly")
+                            Handler(Looper.getMainLooper()).postDelayed({ hideOverlay(); restartVosk() }, 3000)
+                            return
+                        } else {
+                            handleSpeech(spokenText, detectMoodFromText(spokenText))
+                            return
+                        }
+                    }
+
+                    // Agar checkpost ne nahi roka, tabhi ye normal API ke paas jayega
+                    handleSpeech(spokenText, detectMoodFromText(spokenText))
+                } else {
+                    if (CallCommandHandler.isCallActive && CallCommandHandler.isRinging) {
+                        Handler(Looper.getMainLooper()).postDelayed({ startListeningForCommand() }, 500)
+                        return
+                    }
+                    speakWithPersonality("$userName, maine kuch samjha nahi.", "witty")
+                    Handler(Looper.getMainLooper()).postDelayed({ hideOverlay(); restartVosk() }, 3000)
+                }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.get(0)
+                if (!partial.isNullOrEmpty()) updateOverlayText("Partial: $partial")
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+    }
+
+    // 🔥 MIC LOCK FIX: Cancel speechRecognizer before restarting Vosk 🔥
+    private fun restartVosk() {
+        Log.d(tag, "Restarting Vosk...")
+        isListening = false
+        try {
+            speechRecognizer.cancel()
+        } catch (e: Exception) {}
+
+        Handler(Looper.getMainLooper()).postDelayed({ startVoskListening() }, 1000)
+    }
+
+    // 🔥 MIC LOCK FIX: Cancel Vosk before starting speechRecognizer 🔥
+    private fun startListeningForCommand() {
+        if (!isListening) {
+            Handler(Looper.getMainLooper()).post {
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                try {
+                    stopVosk()
+
+                    speechRecognizer.startListening(intent)
+                    isListening = true
+                } catch (e: Exception) { restartVosk() }
+            }
+        }
+    }
+
+    private fun setupOverlayUI() {
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        layoutParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            PixelFormat.TRANSLUCENT
+        )
+        layoutParams?.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        layoutParams?.y = 16
+
+        val inflater = LayoutInflater.from(this)
+        overlayView = inflater.inflate(R.layout.vayu_overlay_layout, null, false)
+        overlayTextView = overlayView?.findViewById(R.id.overlay_text)
+    }
+
+    private fun showOverlay(text: String) {
+        // Main thread par UI update karo, background thread se crash hota hai
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            try {
+                if (overlayView == null) {
+                    // Yahan apna layout inflate karo
+                    overlayView = LayoutInflater.from(this).inflate(R.layout.vayu_overlay_layout, null)
+                }
+                // Text update karo
+                val textView = overlayView?.findViewById<TextView>(R.id.overlay_text)
+
+                // Add view agar attach nahi hai
+                if (overlayView?.parent == null) {
+                    val params = WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                        PixelFormat.TRANSLUCENT // Bas yahan value likh do, '_format =' hata do!
+                    )
+                    // 🔥 YE LINE ADD KARO:
+                    params.gravity = android.view.Gravity.BOTTOM
+                    params.y = 200 // Thoda upar uthane ke liye
+                    windowManager?.addView(overlayView, params)
+                }
+            } catch (e: Exception) {
+                Log.e(tag, "Overlay Error: ${e.message}")
+            }
+        }
+    }
+
+    private fun updateOverlayText(text: String) {
+        Handler(Looper.getMainLooper()).post {
+            try {
+                // Agar overlay khula hai, toh text update kar do
+                overlayView?.findViewById<TextView>(R.id.overlay_text)?.text = text
+            } catch (e: Exception) {
+                Log.e("VayuDebug", "Overlay update error: ${e.message}")
+            }
+        }
+    }
+
+    private fun hideOverlay() {
+        try {
+            if (overlayView != null) {
+                // 🔥 NAYA FIX: WindowManager ke aage ?. laga diya
+                windowManager?.removeView(overlayView)
+                overlayView = null
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Overlay already removed")
+        }
+    }
+
+    private fun speak(text: String, utteranceId: String? = null) {
+        updateOverlayText(text)
+
+        val params = Bundle()
+        if (utteranceId != null) {
+            params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+        }
+
+        // 🔥 Yahan 'textToSpeech' ki jagah 'tts' likho
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+    }
+
+    private fun askFollowUp() {
+        tts.speak("Theek hai Sir, standing by.", TextToSpeech.QUEUE_ADD, null, null)
+        Handler(Looper.getMainLooper()).postDelayed({ hideOverlay(); restartVosk() }, 2500)
+    }
+
+    private fun String.containsAny(vararg keywords: String): Boolean {
+        return keywords.any { this.contains(it, ignoreCase = true) }
+    }
+
+    // ============================================================
+    // 🛠️ HELPER FUNCTIONS
+    // ============================================================
+    private fun extractPdfName(text: String): String {
+        return text.lowercase()
+            .replace("vayu", "")
+            .replace("pdf", "")
+            .replace("file", "")
+            .replace("document", "")
+            .replace("open", "")
+            .replace("karo", "")
+            .replace("kar", "")
+            .replace("de", "")
+            .replace("do", "")
+            .replace("dikhao", "")
+            .replace("kholo", "")
+            .replace("show", "")
+            .replace("bhejo", "")
+            .replace("send", "")
+            .replace("share", "")
+            .replace("sign", "")
+            .replace("forward", "")
+            .replace("ko", "")
+            .replace("waali", "")
+            .replace("wala", "")
+            .replace("hai", "")
+            .replace("ka", "")
+            .replace("ke", "")
+            .replace("ki", "")
+            .replace("पीडीएफ", "")
+            .replace("फाइल", "")
+            .replace("खोलो", "")
+            .replace("दिखाओ", "")
+            .replace("भेजो", "")
+            .replace("कर", "")
+            .replace("दे", "")
+            .replace("दो", "")
+            .trim()
+            .replace(Regex("\\s+"), " ")
+    }
+
+    private fun extractContactName(text: String): String {
+        var lower = text.lowercase()
+        lower = lower.replace(Regex("\\bman\\b"), "maa")
+
+        val koIndex = lower.indexOf(" ko ")
+        if (koIndex > 0) {
+            val beforeKo = lower.substring(0, koIndex).trim().split(" ").last()
+            if (beforeKo.length > 2 && !isCommandWord(beforeKo)) {
+                return beforeKo.replaceFirstChar { it.uppercase() }
+            }
+        }
+
+        val actionWords = listOf("call", "phone", "message", "whatsapp", "pdf", "bhejo", "send", "msg", "sms")
+        for (word in actionWords) {
+            val idx = lower.indexOf("$word ")
+            if (idx >= 0) {
+                val after = lower.substring(idx + word.length + 1).trim().split(" ").first()
+                if (after.length > 2 && !isCommandWord(after)) {
+                    return after.replaceFirstChar { it.uppercase() }
+                }
+            }
+        }
+        return ""
+    }
+
+    private fun extractMessageBody(text: String, contactName: String): String {
+        var lower = text.lowercase()
+        lower = lower.replace(contactName.lowercase(), "")
+
+        val wordsToRemove = listOf(
+            "vayu", "bhaiyu", "whatsapp", "message", "msg", "sms", "bhejo",
+            "send", "karo", "kar", "likho", "ko", "par", "pe", "bol", "de", "do"
+        )
+
+        for (word in wordsToRemove) {
+            lower = lower.replace(Regex("\\b$word\\b"), "")
+        }
+        return lower.trim().replace(Regex("\\s+"), " ")
+    }
+
+    private fun isCommandWord(word: String): Boolean {
+        val commands = setOf(
+            "call", "phone", "whatsapp", "youtube", "spotify", "45", "message", "msg", "sms",
+            "send", "open", "kholo", "play", "bajao", "laga", "pdf", "file",
+            "कॉल", "फोन", "व्हाट्सएप", "यूट्यूब", "खोलो", "बजाओ", "लगा",
+            "flashlight", "torch", "brightness", "bluetooth", "volume", "silent", "camera", "selfie"
+        )
+        return commands.contains(word.lowercase())
+    }
+
+    private fun openPdfFromSpeech(text: String) {
+        serviceScope.launch {
+            val pdfName = extractPdfName(text)
+            val pdfFile = withContext(Dispatchers.IO) {
+                PdfManager.findPdf(this@VayuBackgroundService, pdfName)
+            }
+
+            withContext(Dispatchers.Main) {
+                if (pdfFile != null) {
+                    showOverlay("PDF: ${pdfFile.name}")
+                    speakWithPersonality("Ji $userName! ${pdfFile.nameWithoutExtension} PDF open kar raha hu.", "happy")
+                    PdfManager.openPdf(this@VayuBackgroundService, pdfFile)
+                    Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+                } else {
+                    val all = withContext(Dispatchers.IO) {
+                        PdfManager.listAllPdfs(this@VayuBackgroundService)
+                    }
+                    if (all.isEmpty()) {
+                        speakWithPersonality("$userName, phone mein koi PDF nahi hai.", "friendly")
+                    } else {
+                        speakWithPersonality("$userName, $pdfName nahi mila.", "friendly")
+                    }
+                    Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 4000)
+                }
+            }
+        }
+    }
+
+    private fun sendPdfViaWhatsApp(text: String) {
+        serviceScope.launch {
+            val pdfName = extractPdfName(text)
+            val contactName = extractContactName(text)
+            val pdfFile = withContext(Dispatchers.IO) {
+                PdfManager.findPdf(this@VayuBackgroundService, pdfName)
+            }
+
+            withContext(Dispatchers.Main) {
+                if (pdfFile != null && contactName.isNotBlank()) {
+                    showOverlay("WhatsApp: $contactName")
+                    speakWithPersonality("Ji $userName! ${pdfFile.nameWithoutExtension} $contactName ko bhej raha hu.", "happy")
+                    WhatsAppPdfSender.sendPdfToContact(this@VayuBackgroundService, pdfFile, contactName)
+                    Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+                } else if (pdfFile == null) {
+                    speakWithPersonality("$userName, $pdfName PDF nahi mili.", "friendly")
+                    Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+                } else {
+                    speakWithPersonality("$userName, kis ko bhejna hai? Naam samajh nahi aaya.", "friendly")
+                    Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+                }
+            }
+        }
+    }
+
+    private fun openYouTube(context: Context, query: String) {
+        val search = if (query.isBlank()) "latest hindi songs" else query
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                data = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(search)}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            try {
+                val intent = context.packageManager.getLaunchIntentForPackage("com.google.android.youtube")
+                intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (intent != null) context.startActivity(intent)
+            } catch (e2: Exception) {}
+        }
+    }
+
+    private fun openSpotify(context: Context, query: String) {
+        val search = if (query.isBlank()) "trending" else query
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                data = Uri.parse("spotify:search:${Uri.encode(search)}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            try {
+                val intent = context.packageManager.getLaunchIntentForPackage("com.spotify.music")
+                intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (intent != null) context.startActivity(intent)
+            } catch (e2: Exception) {}
+        }
+    }
+
+    private fun formatPhone(num: String): String {
+        return when {
+            num.startsWith("+") -> num.replace("+", "")
+            num.startsWith("0") -> "91${num.substring(1)}"
+            num.length == 10 -> "91$num"
+            else -> num
+        }
+    }
+
+    // ============================================================
+    // 🛠️ HARDWARE CONTROL LOGIC
+    // ============================================================
+    private fun controlFlashlight(turnOn: Boolean) {
+        try {
+            val cameraIdList = cameraManager.cameraIdList
+            if (cameraIdList.isNotEmpty()) {
+                val cameraId = cameraIdList[0]
+                cameraManager.setTorchMode(cameraId, turnOn)
+                isFlashlightOn = turnOn
+                val status = if (turnOn) "on" else "off"
+                speakWithPersonality("Ji $userName! Flashlight $status kar di hai.", "happy")
+            } else {
+                speakWithPersonality("Sir, Flashlight nahi mili.", "sad")
+            }
+        } catch (e: Exception) {
+            speakWithPersonality("Sir, Flashlight control karne mein error aayi.", "sad")
+            Log.e("VayuService", "Flashlight Error: ${e.message}")
+        }
+        Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+    }
+
+    private fun controlBluetooth(turnOn: Boolean) {
+        val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val bluetoothAdapter = bluetoothManager.adapter
+
+        if (bluetoothAdapter == null) {
+            speakWithPersonality("Sir, aapke phone mein Bluetooth nahi hai.", "sad")
+            Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+            return
+        }
+
+        try {
+            if (turnOn) {
+                if (!bluetoothAdapter.isEnabled) {
+                    val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                    speakWithPersonality("Ji $userName! Bluetooth on karne ki permission maangi hai.", "friendly")
+                } else {
+                    speakWithPersonality("Sir, Bluetooth pehle se on hai.", "friendly")
+                }
+            } else {
+                val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+                speakWithPersonality("Ji $userName! Bluetooth settings khol di hai, wahan se off kar lijiye.", "friendly")
+            }
+        } catch (e: Exception) {
+            speakWithPersonality("Sir, Bluetooth control nahi ho paaya.", "sad")
+            Log.e("VayuService", "Bluetooth Error: ${e.message}")
+        }
+        Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+    }
+
+    private fun controlVolumeAndProfile(command: String) {
+        try {
+            when {
+                command.containsAny("silent", "chup", "mute") -> {
+                    val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !notificationManager.isNotificationPolicyAccessGranted) {
+                        speakWithPersonality("Sir, DND access chahiye silent karne ke liye. Permission de dijiye.", "friendly")
+                        try {
+                            val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(intent)
+                        } catch (e: Exception) {
+                            Log.e("VayuService", "Settings kholne mein error: ${e.message}")
+                        }
+                    } else {
+                        audioManager.ringerMode = AudioManager.RINGER_MODE_SILENT
+                        speakWithPersonality("Ji $userName! Phone silent kar diya hai.", "friendly")
+                    }
+                }
+                command.containsAny("vibrate", "vibration") -> {
+                    audioManager.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                    speakWithPersonality("Ji $userName! Phone vibrate mode pe hai.", "friendly")
+                }
+                command.containsAny("full", "tej", "loud") -> {
+                    audioManager.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                    val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxVolume, 0)
+                    speakWithPersonality("Ji $userName! Volume full kar di hai.", "excited")
+                }
+                command.containsAny("kam", "slow", "low") -> {
+                    val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxVolume / 4, 0)
+                    speakWithPersonality("Ji $userName! Volume kam kar di hai.", "friendly")
+                }
+            }
+        } catch (e: Exception) {
+            speakWithPersonality("Sir, volume control nahi ho paaya.", "sad")
+            Log.e("VayuService", "Volume Error: ${e.message}")
+        }
+        Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+    }
+
+    private fun controlBrightness(command: String) {
+        if (!Settings.System.canWrite(this)) {
+            speakWithPersonality("Sir, Brightness change karne ke liye permission chahiye.", "friendly")
+            val intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS)
+            intent.data = Uri.parse("package:$packageName")
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+            return
+        }
+
+        try {
+            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            when {
+                command.containsAny("full", "tej", "high", "jyada", "max") -> {
+                    Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 255)
+                    speakWithPersonality("Ji $userName! Brightness full kar di hai.", "happy")
+                }
+                command.containsAny("kam", "low", "dim") -> {
+                    Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 30)
+                    speakWithPersonality("Ji $userName! Brightness kam kar di hai.", "friendly")
+                }
+                command.containsAny("medium", "normal", "bich", "half") -> {
+                    Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 127)
+                    speakWithPersonality("Ji $userName! Brightness medium kar di hai.", "friendly")
+                }
+            }
+        } catch (e: Exception) {
+            speakWithPersonality("Sir, Brightness change nahi ho paayi.", "sad")
+            Log.e("VayuService", "Brightness Error: ${e.message}")
+        }
+        Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+    }
+
+    private fun openCamera(isSelfie: Boolean) {
+        try {
+            val intent = if (isSelfie) {
+                Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+                    putExtra("android.intent.extras.CAMERA_FACING", 1)
+                    putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                    putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            } else {
+                Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            startActivity(intent)
+
+            if (isSelfie) {
+                speakWithPersonality("Smile kijiye $userName! Selfie camera khol diya hai.", "excited")
+            } else {
+                speakWithPersonality("Ji $userName! Camera khol diya hai.", "friendly")
+            }
+        } catch (e: Exception) {
+            speakWithPersonality("Sir, Camera app nahi mila.", "sad")
+            Log.e("VayuService", "Camera Error: ${e.message}")
+        }
+        Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+    }
+
+    // ============================================================
+    // 🧠 MAIN SPEECH HANDLER
+    // ============================================================
+    private fun handleSpeech(text: String, detectedMood: String = "neutral") {
+
+        if (CallCommandHandler.isCallActive) {
+            callCommandHandler.processText(text.lowercase())
+            return
+        }
+
+        lastCommand = text
+        lastContext = text
+
+        try {
+            learningEngine.learnCommand(text, true, lastCommand)
+        } catch (e: Exception) {
+            Log.e("VayuService", "Learning Engine Error: ${e.message}")
+        }
+
+        // 🔥🔥 SMART MEMORY - CLEAR ALL 🔥🔥
+        if (text.contains("sab bhool jao") || text.contains("clear memory") || text.contains("memory delete") || text.contains("sab delete")) {
+            try {
+                memoryManager.clearAll()
+                showOverlay("Memory Cleared 🧹")
+                speak("Ji sir, maine apni saari purani baatein dimaag se nikal di hain. Ab main ekdum fresh hu.")
+            } catch (e: Exception) {
+                Log.e("VayuService", "Memory Clear Error: ${e.message}")
+            }
+            Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 4000)
+            return
+        }
+// 🔥🔥 SMART MEMORY - SAVE 🔥🔥
+        if (text.contains("yaad rakh") || text.contains("yad rakh") || text.contains("note kar") || text.contains("save kar") || text.contains("meri baat sun") || text.contains("yaad rakho") || text.contains("yad rakho")) {
+
+            Log.d("VayuService", "🧠 MEMORY SAVE COMMAND DETECTED: $text")
+
+            try {
+                val result = memoryManager.saveMemory(text)
+
+                if (result.contains("Yaad kar liya", ignoreCase = true) || result.contains("Yaad", ignoreCase = true)) {
+                    showOverlay(result)
+                    speak("Ji sir, maine yaad kar liya hai.")
+                } else {
+                    speak("Sir, main samajh nahi paaya ki kya yaad rakhna hai.")
+                }
+            } catch (e: Exception) {
+                Log.e("VayuService", "Memory Save Error: ${e.message}")
+            }
+            Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+            return
+        }
+
+        // 🔥🔥 SMART MEMORY - SEARCH/RETRIEVE 🔥🔥
+        if (text.contains("kahan hai") || text.contains("kya tha") || text.contains("yaad hai") || text.contains("kya hai") || text.contains("batao") || text.contains("kaun hai") || text.contains("name kya") || text.contains("naam kya") || text.contains("mera naam") || text.contains("batana") || text.contains("bata")) {
+
+            Log.d("VayuService", "🔍 MEMORY SEARCH COMMAND DETECTED")
+            Log.d("VayuService", "🔍 RAW TEXT: $text")
+
+            // 🔥🔥 SAHI QUERY CLEANING 🔥🔥
+            var query = text.lowercase(Locale.ENGLISH)
+
+            // Sirf question words hatao, content mat hatao!
+            query = query.replace("vayu", "")
+            query = query.replace("bhaiyu", "")
+            query = query.replace("bhai", "")
+            query = query.replace("kahan hai", "")
+            query = query.replace("kya tha", "")
+            query = query.replace("yaad hai", "")
+            query = query.replace("kya hai", "")
+            query = query.replace("batao", "")
+            query = query.replace("kaun hai", "")
+            query = query.replace("batana", "")
+            query = query.replace("bata", "")
+
+            query = query.replace(Regex("\\s+"), " ").trim()
+
+            Log.d("VayuService", "🔍 CLEANED QUERY BHEJ RAHA HU: '$query'")
+
+            if (query.isNotEmpty() && query.length > 2) {
+                try {
+                    // Yahan ye tera naya Room DB wala MemoryManager call hoga
+                    val result = memoryManager.searchMemory(query)
+                    Log.d("VayuService", "🔍 SEARCH RESULT AAYA: '$result'")
+
+                    if (result != null) {
+                        showOverlay("Yaad Hai: $result")
+                        speak("Sir, mujhe yaad hai: $result")
+                        Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 5000)
+                        return // Agar mil gaya tabhi return karega, aage Groq pe nahi jayega
+                    }
+
+                    Log.d("VayuService", "🔍 MEMORY ME NAHI MILA, SENDING TO GROQ AI")
+                    // Agar null aaya, to code aage flow hoga aur Groq se poochega (ex: "India ka PM")
+
+                } catch (e: Exception) {
+                    Log.e("VayuService", "Memory Search Error: ${e.message}")
+                }
+            }
+        }
+        // 0. Hardware Controls
+        if (text.containsAny("flashlight", "torch")) {
+            if (text.containsAny("on", "jala", "chalu")) controlFlashlight(true)
+            else if (text.containsAny("off", "band", "bhuja")) controlFlashlight(false)
+            else controlFlashlight(!isFlashlightOn)
+            return
+        }
+
+        if (text.containsAny("bluetooth")) {
+            if (text.containsAny("on", "chalu")) controlBluetooth(true)
+            else if (text.containsAny("off", "band")) controlBluetooth(false)
+            return
+        }
+
+        if (text.containsAny("volume", "awaz", "silent", "chup", "vibrate", "vibration")) {
+            controlVolumeAndProfile(text)
+            return
+        }
+
+        if (text.containsAny("brightness", "roshni")) {
+            controlBrightness(text)
+            return
+        }
+
+        if (text.containsAny("camera", "selfie", "photo")) {
+            if (text.containsAny("selfie", "front")) openCamera(true)
+            else openCamera(false)
+            return
+        }
+
+        // 🔥 FIREWALL: Pehle Vayu check karega ki kya ye Reminder hai?
+        val isReminderHandled = parseAndSetHinglishReminder(text)
+        if (isReminderHandled) {
+            // Agar reminder set ho gaya, toh Vayu ko wapas listening mode mein bhejo
+            Log.d("VayuState", "Reminder set. Resetting mic to listen for Wake Word again.")
+            Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+            return
+        }
+
+        // 1. WhatsApp
+        if (text.containsAny("whatsapp", "message", "msg", "sms", "मैसेज", "व्हाट्सएप")) {
+            val contactName = extractContactName(text)
+            if (contactName.isNotBlank()) {
+                if (text.containsAny("call", "कॉल", "phone")) {
+                    showOverlay("📞 WhatsApp call: $contactName")
+                    speakWithPersonality("Ji $userName! WhatsApp pe $contactName ko call laga raha hu.", "friendly")
+
+                    try {
+                        val resolver = contentResolver
+                        val cursor = resolver.query(
+                            android.provider.ContactsContract.Data.CONTENT_URI,
+                            arrayOf(android.provider.ContactsContract.Data._ID, android.provider.ContactsContract.Data.DISPLAY_NAME),
+                            "${android.provider.ContactsContract.Data.MIMETYPE} = ?",
+                            arrayOf("vnd.android.cursor.item/vnd.com.whatsapp.voip.call"),
+                            null
+                        )
+
+                        var bestId: String? = null
+                        var startsWithId: String? = null
+                        var fallbackId: String? = null
+
+                        if (cursor != null) {
+                            val idIndex = cursor.getColumnIndex(android.provider.ContactsContract.Data._ID)
+                            val nameIndex = cursor.getColumnIndex(android.provider.ContactsContract.Data.DISPLAY_NAME)
+
+                            while (cursor.moveToNext()) {
+                                val currentName = cursor.getString(nameIndex) ?: ""
+                                val currentId = cursor.getString(idIndex)
+                                val lowerCurrent = currentName.lowercase()
+                                val lowerSearch = contactName.lowercase()
+
+                                if (lowerCurrent.contains(lowerSearch)) {
+                                    if (fallbackId == null) fallbackId = currentId
+                                    if (lowerCurrent == lowerSearch) {
+                                        bestId = currentId
+                                        break
+                                    } else if (lowerCurrent.startsWith(lowerSearch) && startsWithId == null) {
+                                        startsWithId = currentId
+                                    }
+                                }
+                            }
+                            cursor.close()
+                        }
+
+                        val finalWaId = bestId ?: startsWithId ?: fallbackId
+
+                        if (finalWaId != null) {
+                            val waIntent = Intent(Intent.ACTION_VIEW)
+                            waIntent.setDataAndType(Uri.parse("content://com.android.contacts/data/$finalWaId"), "vnd.android.cursor.item/vnd.com.whatsapp.voip.call")
+                            waIntent.setPackage("com.whatsapp")
+                            waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(waIntent)
+                        } else {
+                            val phoneNumber = ContactResolver.getPhoneNumber(this, contactName)
+                            if (phoneNumber != null) {
+                                val formatted = formatPhone(phoneNumber)
+                                val waChat = Intent(Intent.ACTION_VIEW).apply {
+                                    data = Uri.parse("https://wa.me/$formatted")
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    setPackage("com.whatsapp")
+                                }
+                                startActivity(waChat)
+                                speakWithPersonality("$contactName ka direct WhatsApp call nahi mila, chat khol di hai.", "friendly")
+                            } else {
+                                speakWithPersonality("$contactName ka number nahi mila.", "friendly")
+                            }
+                        }
+                    } catch (e: Exception) {
+                        speakWithPersonality("WhatsApp call lagane mein error aayi.", "friendly")
+                    }
+                    Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+                    return
+                }
+
+                val messageBody = extractMessageBody(text, contactName)
+
+                if (messageBody.isNotBlank()) {
+                    val finalMessage = "Vayu:- $messageBody"
+                    showOverlay("💬 WhatsApp: $contactName\nMessage: $finalMessage")
+                    speakWithPersonality("Ji $userName! $contactName ko likh raha hu: $messageBody", "friendly")
+
+                    try {
+                        val phoneNumber = ContactResolver.getPhoneNumber(this, contactName)
+                        if (phoneNumber != null) {
+                            val formatted = formatPhone(phoneNumber)
+                            val waChat = Intent(Intent.ACTION_VIEW).apply {
+                                data = Uri.parse("https://api.whatsapp.com/send?phone=$formatted&text=${Uri.encode(finalMessage)}")
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                setPackage("com.whatsapp")
+                            }
+                            AutoSendManager.isAutoSendPending = true
+                            startActivity(waChat)
+                        } else {
+                            speakWithPersonality("$contactName ka number nahi mila.", "sad")
+                        }
+                    } catch (e: Exception) {
+                        speakWithPersonality("WhatsApp kholne mein error aayi.", "sad")
+                    }
+                } else {
+                    showOverlay("💬 WhatsApp: $contactName")
+                    speakWithPersonality("Ji $userName! $contactName ka WhatsApp chat khul raha hai.", "friendly")
+                    try {
+                        val phoneNumber = ContactResolver.getPhoneNumber(this, contactName)
+                        if (phoneNumber != null) {
+                            val formatted = formatPhone(phoneNumber)
+                            val waChat = Intent(Intent.ACTION_VIEW).apply {
+                                data = Uri.parse("https://api.whatsapp.com/send?phone=$formatted")
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                setPackage("com.whatsapp")
+                            }
+                            startActivity(waChat)
+                        } else {
+                            speakWithPersonality("$contactName ka number nahi mila.", "sad")
+                        }
+                    } catch (e: Exception) {}
+                }
+
+                Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+                return
+            }
+        }
+
+        // 2. Normal Call
+        if (text.containsAny("call", "phone", "dial", "कॉल", "फोन") && !text.containsAny("whatsapp", "व्हाट्सएप", "message", "msg", "sms", "मैसेज")) {
+            if (!text.containsAny("youtube", "spotify", "song", "gaane", "music", "बजाओ", "लगा")) {
+                val contactName = extractContactName(text)
+                if (contactName.isNotBlank()) {
+                    showOverlay("📞 Normal Call: $contactName")
+                    speakWithPersonality("Ji $userName! $contactName ko normal call laga raha hu.", "friendly")
+
+                    try {
+                        val phoneNumber = ContactResolver.getPhoneNumber(this, contactName)
+                        if (phoneNumber != null) {
+                            val normalCall = Intent(Intent.ACTION_CALL).apply {
+                                data = Uri.parse("tel:$phoneNumber")
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(normalCall)
+                        } else {
+                            speakWithPersonality("$contactName ka number nahi mila.", "friendly")
+                        }
+                    } catch (e: Exception) {
+                        speakWithPersonality("Contact dhundne mein problem aayi.", "friendly")
+                    }
+                    Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+                    return
+                }
+            }
+        }
+
+        // 3. PDF
+        if (text.containsAny("pdf", "file", "document", "पीडीएफ", "फाइल")) {
+            if (text.containsAny("open", "kholo", "dikhao", "show", "खोलो", "दिखाओ")) {
+                openPdfFromSpeech(text)
+                return
+            }
+            if (text.containsAny("send", "bhejo", "share", "sign", "भेजो")) {
+                sendPdfViaWhatsApp(text)
+                return
+            }
+        }
+
+        // 4. Music (Spotify & YouTube)
+        if (text.containsAny("song", "gaane", "bajao", "play", "music", "laga", "लगा", "बजाओ", "गाने", "45", "spotify")) {
+            val songName = text.lowercase()
+                .replace("youtube", "")
+                .replace("spotify", "")
+                .replace("45", "")
+                .replace("vayu", "")
+                .replace("song", "")
+                .replace("gaane", "")
+                .replace("bajao", "")
+                .replace("play", "")
+                .replace("music", "")
+                .replace("laga", "")
+                .replace("लगा", "")
+                .replace("बजाओ", "")
+                .replace("गाने", "")
+                .replace("per", "")
+                .replace("pe", "")
+                .replace("main", "")
+                .trim()
+                .replace(Regex("\\s+"), " ")
+
+            if (text.containsAny("spotify", "45")) {
+                showOverlay("🎵 Spotify: $songName")
+                speakWithPersonality("Ji $userName! Spotify pe $songName laga raha hu.", "happy")
+                openSpotify(this, songName)
+            } else {
+                showOverlay("🎵 YouTube: $songName")
+                speakWithPersonality("Ji $userName! YouTube pe $songName laga raha hu.", "happy")
+                openYouTube(this, songName)
+            }
+            Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+            return
+        }
+
+        // 5. Apps
+        if (text.containsAny("open", "kholo", "start", "खोलो")) {
+            var appFound = false
+            for ((appName, packageName) in allInstalledApps) {
+                if (text.contains(appName)) {
+                    showOverlay("$appName open kar raha hu...")
+                    speakWithPersonality("Ji $userName! $appName open kar raha hu.", "friendly")
+                    try {
+                        packageManager.getLaunchIntentForPackage(packageName)?.let {
+                            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                            startActivity(it)
+                        }
+                    } catch (e: Exception) {}
+                    appFound = true
+                    Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 2000)
+                    return
+                }
+            }
+            if(!appFound) {
+                speakWithPersonality("Sir, ye app nahi mili.", "sad")
+                Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 2000)
+                return
+            }
+        }
+
+        // 6. Groq AI (FIREWALL: Sirf tab chalega jab local commands match na hon)
+        val query = text.replace("vayu", "").replace("bhaiyu", "").trim()
+
+        if (query.length >= 5) {
+            showOverlay("Sawal: $query\nVayu soch raha hai... 🧠")
+            try {
+                // Yahan Cloud AI ko call tabhi jayega jab upar ke kisi block ne 'return' na kiya ho
+                processUserSpeech(query)
+            } catch (e: Exception) {
+                Log.e("VayuService", "Groq AI call failed: ${e.message}")
+                speakWithPersonality("Sir, abhi samajh nahi pa raha.", "sad")
+                Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+            }
+            return
+        }
+
+        speakWithPersonality("$userName, maine thoda confuse ho gaya. Kripya dobara boliye.", "witty")
+        Handler(Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+    }
+
+    // File: VayuBackgroundService.kt
+    private fun processUserSpeech(query: String) {
+        serviceScope.launch {
+            try {
+                // 1. LOCAL DIMAAG (SmolLM2): 2-second mein check karega ki user chahta kya hai
+                val jsonResponse = com.example.vayuai.VayuBrain.generateResponse(query)
+                Log.d("VayuAI_Router", "🎯 Traffic Police Decision: $jsonResponse")
+
+                // Anti-Crash JSON Parser
+                val cleanJson = jsonResponse.replace(Regex("^[^{]*"), "").replace(Regex("[^}]*$"), "")
+                val jsonObject = org.json.JSONObject(cleanJson)
+                val type = jsonObject.optString("type", "unknown")
+
+                // 🔀 DECISION TIME
+                if (type == "action") {
+                    // 🔥 RASTA 1: OFFLINE MULTI-TASKING MODE
+                    val intentsArray = jsonObject.optJSONArray("intents")
+
+                    if (intentsArray != null && intentsArray.length() > 0) {
+                        val intentsList = mutableListOf<String>()
+                        for (i in 0 until intentsArray.length()) {
+                            intentsList.add(intentsArray.getString(i))
+                        }
+
+                        withContext(Dispatchers.Main) {
+                            speakWithPersonality("Ji sir, saare kaam ek sath karta hoon.", "witty", java.util.UUID.randomUUID().toString())
+
+                            // 1. Show overlay
+                            overlayManager.show(R.layout.vayu_overlay_layout)
+
+                            // 2. Map intents to tasks
+                            val tasks = intentsList.map { mapIntentToTask(it, query) }
+
+                            // 3. Bind overlay to executor completion
+                            overlayManager.bindToExecutor(taskExecutor)
+
+                            // 4. Enqueue and execute
+                            taskExecutor.enqueue(tasks)
+                        }
+                    }
+                }
+                else if (type == "question") {
+                    // ... (Tera Online Cloud API / Groq wala code yahan as it is rahega) ...
+                    // 🌐 RASTA 2: ONLINE CLOUD API MODE (Sirf gyaan ke liye)
+                    val sharedPrefs = getSharedPreferences("VayuPrefs", Context.MODE_PRIVATE)
+                    val apiKey = sharedPrefs.getString("API_KEY", "")?.trim() ?: ""
+
+                    if (apiKey.isNullOrEmpty()) {
+                        // Agar chaabi (key) nahi hai toh pyar se bol do
+                        withContext(Dispatchers.Main) {
+                            speakWithPersonality("Sir, is sawal ke liye mujhe internet chahiye. Kripya Dashboard mein API key daal dijiye.", "witty", java.util.UUID.randomUUID().toString())
+                        }
+                    } else {
+                        // Agar chaabi hai, toh cloud ko bhej do
+                        withContext(Dispatchers.Main) {
+                            // speakWithPersonality("Soch raha hoon...", "witty", java.util.UUID.randomUUID().toString())
+                            Log.d("VayuAI_Online", "Calling Cloud API with Key...")
+                        }
+
+                        // 🔥 NAYA: Cloud API call trigger
+                        fetchAnswerFromCloud(query, apiKey)
+                    }
+                }
+                else {
+                    // Agar model confuse ho jaye
+                    withContext(Dispatchers.Main) {
+                        speakWithPersonality("Sir, kripya dobara boliye.", "witty", java.util.UUID.randomUUID().toString())
+                    }
+                }
+
+            } catch (e: Exception) {
+                Log.e("VayuAI_Error", "❌ Router Error: ${e.message}")
+                withContext(Dispatchers.Main) {
+                    speakWithPersonality("Sir, processing mein kuch error aa gaya.", "witty", java.util.UUID.randomUUID().toString())
+                }
             }
         }
     }
@@ -1031,41 +1885,371 @@ class VayuBackgroundService : Service(), TextToSpeech.OnInitListener {
         if (status == TextToSpeech.SUCCESS) {
             tts.language = Locale("hi", "IN")
             tts.setSpeechRate(0.85f)
-        }
-    }
 
-    private fun speak(text: String) {
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, null)
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId == aiResponseUtteranceId) {
+                        Handler(Looper.getMainLooper()).postDelayed({
+                            askFollowUp()
+                        }, 500)
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                }
+            })
+        }
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(channelId, "Vayu Service", NotificationManager.IMPORTANCE_DEFAULT)
-            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(
+                NotificationChannel(channelId, "Vayu Service", NotificationManager.IMPORTANCE_DEFAULT)
+            )
         }
     }
 
     private fun getNotification(text: String): Notification {
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, channelId)
-        } else { @Suppress("DEPRECATION") Notification.Builder(this) }
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, channelId) else @Suppress("DEPRECATION") Notification.Builder(this)
         return builder.setContentTitle("Vayu AI (Active)").setContentText(text).setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
     override fun onBind(intent: Intent?): IBinder? = null
 
+    // ============================================================
+    // 🔒 VOICE LOCK HELPER FUNCTIONS (MATH AUR MEMORY)
+    // ============================================================
+    private fun cosineSimilarity(vectorA: FloatArray, vectorB: FloatArray): Float {
+        var dotProduct = 0.0f
+        var normA = 0.0f
+        var normB = 0.0f
+        for (i in vectorA.indices) {
+            dotProduct += vectorA[i] * vectorB[i]
+            normA += vectorA[i] * vectorA[i]
+            normB += vectorB[i] * vectorB[i]
+        }
+        return if (normA == 0.0f || normB == 0.0f) 0.0f else (dotProduct / (Math.sqrt(normA.toDouble()) * Math.sqrt(normB.toDouble()))).toFloat()
+    }
+
+    private fun saveVoicePrint(vector: FloatArray) {
+        // 1. SharedPreferences file kholo (Same naam se jo getSavedVoicePrint mein hai)
+        val prefs = getSharedPreferences("VayuVoiceLock", Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+
+        // 2. FloatArray ko comma-separated String mein badlo (e.g., "0.12,-0.45,0.89...")
+        val vectorString = vector.joinToString(",")
+
+        // 3. String ko same key "lucky_voice_vector" ke andar save karo
+        editor.putString("lucky_voice_vector", vectorString)
+
+        // 4. Sabse Zaroori: Save apply karo! (Iske bina save nahi hota)
+        editor.apply()
+
+        android.util.Log.d("VayuVoiceLock", "✅ Voice Print Local Memory mein SAVE ho gaya! Size: ${vector.size}")
+    }
+
+    private fun getSavedVoicePrint(): FloatArray? {
+        val prefs = getSharedPreferences("VayuVoiceLock", Context.MODE_PRIVATE)
+        val vectorString = prefs.getString("lucky_voice_vector", null) ?: return null
+        return vectorString.split(",").map { it.toFloat() }.toFloatArray()
+    }
+
+    // Dashboard UI ke button se is function ko call karna
+    fun startVoiceEnrollment() {
+        showOverlay("Recording Mode... Kripya boliye: 'Hello Vayu'")
+
+        // 🔥 FIX 1: Vayu ab khud 'Hello Vayu' nahi bolega!
+        speak("Sir, voice lock set karne ke liye, ab apni aawaz dijiye.")
+
+        isEnrollmentMode = false
+
+        // Timer ko 4 second kar diya taaki Vosk purani aawaz bhool jaye
+        Handler(Looper.getMainLooper()).postDelayed({
+            isEnrollmentMode = true
+            Log.d("VayuDebug", "Vayu chup. Ab user asli aawaz dega!")
+        }, 4000)
+    }
     override fun onDestroy() {
+        wakeLock?.let { if (it.isHeld) it.release() }
         try { unregisterReceiver(notificationReceiver) } catch (e: Exception) {}
-        try { ringtone?.stop() } catch (e: Exception) {} // Stop siren if active
+        try { unregisterReceiver(screenReceiver) } catch (e: Exception) {}
+        try { unregisterReceiver(batteryReceiver) } catch (e: Exception) {}
+      //  try { unregisterReceiver(timeReceiver) } catch (e: Exception) {}
+        try { unregisterReceiver(callReceiver) } catch (e: Exception) {}
+        try { unregisterReceiver(reminderSpeechReceiver) } catch (e: Exception) {}
+        try { unregisterReceiver(modeChangeReceiver) } catch (e: Exception) {}
+        try { unregisterReceiver(forceListenReceiver) } catch (e: Exception) {}
+        try { callStateManager.stopListening() } catch (e: Exception) {}
+        callCommandHandler.cleanup()
+        try { ringtone?.stop() } catch (e: Exception) {}
         isListening = false
         speechRecognizer.destroy()
-        try {
-            voskSpeechService?.cancel()
-            voskSpeechService?.shutdown()
-        } catch (e: Exception) { Log.e(tag, "Failed to stop Vosk: ${e.message}") }
+        stopVosk()
         if (::tts.isInitialized) tts.shutdown()
+
+        // --- CLEANUP NEW ARCHITECTURE ---
+        if (::overlayManager.isInitialized) overlayManager.destroy()
+        if (::taskExecutor.isInitialized) taskExecutor.shutdown()
+
         hideOverlay()
+
+        serviceJob.cancel()
         super.onDestroy()
+    }
+    fun parseAndSetHinglishReminder(command: String): Boolean {
+        var lowerCommand = command.lowercase().trim()
+
+        // Numbers convert karo
+        lowerCommand = lowerCommand
+            .replace("ek", "1").replace("one", "1")
+            .replace("do", "2").replace("two", "2")
+            .replace("teen", "3").replace("three", "3")
+            .replace("char", "4").replace("four", "4")
+            .replace("panch", "5").replace("five", "5")
+            .replace("das", "10").replace("ten", "10")
+
+        // 🔥 NAYA FIX: Har tarah ke "Yaad" aur "Reminder" words ko pakdega
+        val isReminderIntent = lowerCommand.contains("reminder") ||
+                lowerCommand.contains("yaad dila") ||
+                lowerCommand.contains("yad dila") ||
+                lowerCommand.contains("bad me") ||
+                lowerCommand.contains("baad mein")
+
+        if (isReminderIntent) {
+            val timePattern = "(\\d+)\\s*(minute|min|minutes|ghante|ghanta|hour|hours)".toRegex()
+            val matchResult = timePattern.find(lowerCommand)
+
+            if (matchResult != null) {
+                val timeValue = matchResult.groupValues[1].toLong()
+                val timeUnit = matchResult.groupValues[2]
+
+                var delayInMillis = 0L
+                if (timeUnit.contains("min")) delayInMillis = timeValue * 60 * 1000
+                else if (timeUnit.contains("ghante") || timeUnit.contains("ghanta") || timeUnit.contains("hour")) {
+                    delayInMillis = timeValue * 60 * 60 * 1000
+                }
+
+                val triggerTimeInMillis = System.currentTimeMillis() + delayInMillis
+
+                var cleanTitle = lowerCommand
+                    .replace("vayu", "").replace(matchResult.value, "")
+                    .replace("baad mein", "").replace("bad me", "")
+                    .replace("yaad dila dena", "").replace("yaad dilana", "")
+                    .replace("yad dila", "").replace("yaad dila", "")
+                    .replace("reminder dena", "").replace("reminder do", "")
+                    .replace("mujhe", "").replace("hai", "").replace("ko", "").trim()
+
+                if (cleanTitle.isEmpty()) cleanTitle = "Important Task"
+
+                // Alarm set karo
+                scheduleVayuTask(this, triggerTimeInMillis, cleanTitle)
+                speak("Ji, main aapko $timeValue $timeUnit baad '$cleanTitle' ke liye yaad dila doonga.")
+                Log.d("VayuReminder", "Reminder set for: $cleanTitle at $triggerTimeInMillis")
+
+                return true // 👈 Yahan se TRUE jayega matlab Reminder Set Ho Gaya!
+            } else {
+                speak("Sir, aapne time nahi bataya. Kripya bataiye kitne minute ya ghante baad yaad dilau?")
+                return true // 👈 Yahan bhi TRUE jayega taaki API gyaan na de.
+            }
+        }
+
+        return false // 👈 Agar reminder ka word nahi tha, tabhi FALSE jayega.
+    }
+
+    fun scheduleVayuTask(context: android.content.Context, triggerTimeInMillis: Long, taskTitle: String) {
+        val alarmManager = context.getSystemService(android.content.Context.ALARM_SERVICE) as android.app.AlarmManager
+        val intent = android.content.Intent(context, VayuAlarmReceiver::class.java)
+
+        // 🔥 NAYA: Task ka naam receiver ko bhej rahe hain
+        intent.putExtra("TASK_TITLE", taskTitle)
+
+        // 🔥 NAYA: System.currentTimeMillis().toInt() lagaya taaki ek saath 10 reminder bhi set ho sakein!
+        val pendingIntent = android.app.PendingIntent.getBroadcast(
+            context, System.currentTimeMillis().toInt(), intent,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            if (alarmManager.canScheduleExactAlarms()) {
+                alarmManager.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerTimeInMillis, pendingIntent)
+            } else {
+                alarmManager.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerTimeInMillis, pendingIntent)
+            }
+        } else {
+            alarmManager.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerTimeInMillis, pendingIntent)
+        }
+    }
+
+    private fun copyAssetsToFiles(context: Context) {
+        val assetManager = context.assets
+        val targetDir = java.io.File(filesDir, "model-hi/spk_model")
+        if (!targetDir.exists()) {
+            targetDir.mkdirs()
+            // Assets se saari files copy karo
+            assetManager.list("model-hi/spk_model")?.forEach { fileName ->
+                val inputStream = assetManager.open("model-hi/spk_model/$fileName")
+                val outputFile = java.io.File(targetDir, fileName)
+                inputStream.use { input ->
+                    outputFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            }
+        }
+    }
+
+    // 🔥 THE CLOUD API FUNCTION (Groq)
+    private suspend fun fetchAnswerFromCloud(query: String, apiKey: String) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val client = okhttp3.OkHttpClient()
+                val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+                // Groq API ka Prompt Setup (Vayu ki Personality)
+                val jsonBody = """
+                    {
+                     "model": "llama-3.1-8b-instant",
+                        "messages": [
+                            {"role": "system", "content": "You are Vayu, a helpful, witty, and extremely fast AI voice assistant created by Lucky. Give very short, direct answers in Hindi or Hinglish. Never write code unless asked."},
+                            {"role": "user", "content": "$query"}
+                        ],
+                        "max_tokens": 150
+                    }
+                """.trimIndent()
+
+                val requestBody = jsonBody.toRequestBody(jsonMediaType)
+                val request = okhttp3.Request.Builder()
+                    .url("https://api.groq.com/openai/v1/chat/completions")
+                    .addHeader("Authorization", "Bearer $apiKey") // User ki daali hui key yahan use hogi
+                    .post(requestBody)
+                    .build()
+
+                val response = client.newCall(request).execute()
+                val responseBody = response.body?.string()
+
+                if (response.isSuccessful && responseBody != null) {
+                    // Response se answer nikalna
+                    val jsonObject = org.json.JSONObject(responseBody)
+                    val choices = jsonObject.getJSONArray("choices")
+                    val answer = choices.getJSONObject(0).getJSONObject("message").getString("content")
+
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        Log.d("VayuAI_Online", "☁️ Cloud Answer: $answer")
+                        // Vayu aawaz mein jawab dega
+                        aiResponseUtteranceId = java.util.UUID.randomUUID().toString()
+                        speakWithPersonality(answer, "neutral", aiResponseUtteranceId)
+                    }
+                } else {
+                    // 🔥 ERROR AAYA TOH KYA KARNA HAI (Freeze Fix)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        // Exact error logcat mein print hoga taaki apun ko sachai pata chale
+                        Log.e("VayuAI_Online", "❌ Groq ne reject kiya! Code: ${response.code}, Body: $responseBody")
+                        speakWithPersonality("Sir, lagta hai API key galat hai ya limit cross ho gayi hai.", "sad", java.util.UUID.randomUUID().toString())
+                        
+                        // 🔥 Yahan UI hatane aur Mic on karne wala code
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+                    }
+                }
+            } catch (e: Exception) {
+                // 🔥 INTERNET NAHI HAI TOH (Freeze Fix)
+                Log.e("VayuAI_Online", "❌ API Error: ${e.message}")
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    speakWithPersonality("Sir, internet connection mein kuch problem hai.", "sad", java.util.UUID.randomUUID().toString())
+                    
+                    // 🔥 Mic wapas ON karne wala code
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ askFollowUp() }, 3000)
+                }
+            }
+        }
+    }
+
+    // 🔥 THE ACTION EXECUTOR (Vayu ke Haath-Pair)
+    private fun executeAction(intentString: String) {
+        when (intentString) {
+            "wifi_on" -> {
+                Log.d("VayuAction", "📶 WiFi chalu kar raha hoon...")
+                // Note: Android 10+ mein direct WiFi on karna mushkil hai,
+                // isliye hum user ko WiFi settings panel dikha sakte hain.
+                val panelIntent = android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)
+                panelIntent.flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                startActivity(panelIntent)
+            }
+
+            "open_youtube" -> {
+                Log.d("VayuAction", "▶️ YouTube khol raha hoon...")
+                val ytIntent = packageManager.getLaunchIntentForPackage("com.google.android.youtube")
+                if (ytIntent != null) {
+                    ytIntent.flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    startActivity(ytIntent)
+                } else {
+                    // Agar YouTube install nahi hai toh browser mein kholo
+                    val webIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://www.youtube.com"))
+                    webIntent.flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    startActivity(webIntent)
+                }
+            }
+
+            "msg_shivam_hello" -> {
+                Log.d("VayuAction", "💬 Shivam ko message bhej raha hoon...")
+                // Yahan tera wo Accessibility Service wala AutoSendManager call hoga
+                // jo Shivam ka chat khol kar usme "Hello" type karke send dabayega.
+            }
+
+            else -> {
+                Log.d("VayuAction", "⚠️ Ye action abhi code nahi kiya: $intentString")
+            }
+        }
+    }
+
+    // --- NEW TASK MAPPING ---
+    private fun mapIntentToTask(intentId: String, transcript: String): VayuTask {
+        return when (intentId) {
+            "wifi_on" -> VayuTask.SystemTask(action = {
+                toggleWifi(true)
+            })
+
+            "open_youtube" -> VayuTask.ActivityTask(
+                intentBuilder = {
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://youtube.com"))
+                },
+                minimumDelayMs = 1500L // YouTube needs more time
+            )
+
+            "msg_shivam_hello" -> VayuTask.AccessibilityTask(
+                command = AccessibilityCommand(
+                    type = AccessibilityCommand.CommandType.SEND_WHATSAPP,
+                    contactName = "Shivam",
+                    message = "Hello",
+                    originalTranscript = transcript
+                )
+            )
+
+            else -> VayuTask.SystemTask(action = {
+                // Fallback to legacy executeAction for non-refactored intents
+                withContext(Dispatchers.Main) {
+                    executeAction(intentId)
+                }
+                Result.success(Unit)
+            })
+        }
+    }
+
+    private suspend fun toggleWifi(enable: Boolean): Result<Unit> {
+        return try {
+            // Modern Android: open panel instead of direct toggle
+            val intent = Intent(Settings.ACTION_WIFI_SETTINGS).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            startActivity(intent)
+            delay(800)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 }

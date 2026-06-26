@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">vayuai</string>
+    <string name="whatsapp_accessibility_description">Vayu AI ko WhatsApp pe Auto-Send karne ke liye ye permission chahiye.</string>
 </resources>
